@@ -208,27 +208,82 @@ class FaceDetector:
 
     def __init__(self, model_path=None, use_gpu=True):
         import onnxruntime as ort
-        model_path = model_path or res_path("twarze.onnx") or res_path("det_10g.onnx")
-        if not model_path:
+        self.ort = ort
+        self.path = model_path or res_path("twarze.onnx") or res_path("det_10g.onnx")
+        if not self.path:
             raise RuntimeError("Brak pliku modelu twarzy (twarze.onnx).")
         avail = ort.get_available_providers()
-        prov = []
-        if use_gpu:
-            for p in ("DmlExecutionProvider", "CUDAExecutionProvider"):
-                if p in avail:
-                    prov.append(p)
-        prov.append("CPUExecutionProvider")
-        so = ort.SessionOptions()
-        so.log_severity_level = 3
-        try:
-            self.sess = ort.InferenceSession(model_path, so, providers=prov)
-        except Exception:
-            self.sess = ort.InferenceSession(model_path, so, providers=["CPUExecutionProvider"])
-        used = self.sess.get_providers()
-        self.device = "karta graficzna" if used and used[0] != "CPUExecutionProvider" else "procesor"
-        self.inp = self.sess.get_inputs()[0].name
+        self.gpu = [p for p in ("DmlExecutionProvider", "CUDAExecutionProvider") if use_gpu and p in avail]
+        self.sessions = {}
         self.strides = (8, 16, 32)
         self._centers = {}
+        self.note = ""
+        self.device = "karta graficzna" if self.gpu else "procesor"
+
+    def _static_model(self, H, W):
+        """Model z wymiarami ustawionymi na sztywno pod dany rozmiar obrazu.
+        Oryginalny plik ma zapisane wymiary 640×640, przez co karta graficzna (DirectML) się myli."""
+        import onnx
+        from onnx import helper, numpy_helper
+        m = onnx.load(self.path)
+        g = m.graph
+        d = g.input[0].type.tensor_type.shape.dim
+        for i, v in ((0, 1), (2, H), (3, W)):
+            d[i].ClearField("dim_param")
+            d[i].dim_value = v
+        for o in g.output:
+            o.type.tensor_type.ClearField("shape")
+        del g.value_info[:]
+        inits = {i.name for i in g.initializer}
+        need = list(dict.fromkeys(n.input[1] for n in g.node if n.op_type == "Reshape" and n.input[1] not in inits))
+        if need:
+            probe = onnx.ModelProto()
+            probe.CopyFrom(m)
+            for name in need:
+                probe.graph.output.append(helper.make_tensor_value_info(name, onnx.TensorProto.INT64, None))
+            so = self.ort.SessionOptions()
+            so.log_severity_level = 3
+            ps = self.ort.InferenceSession(probe.SerializeToString(), so, providers=["CPUExecutionProvider"])
+            vals = ps.run(need, {g.input[0].name: np.zeros((1, 3, H, W), np.float32)})
+            for name, v in zip(need, vals):
+                g.initializer.append(numpy_helper.from_array(np.asarray(v, np.int64), name + "_staly"))
+                for n in g.node:
+                    if n.op_type == "Reshape" and n.input[1] == name:
+                        n.input[1] = name + "_staly"
+            while True:                       # usuń niepotrzebne już węzły liczące kształty
+                used = {o.name for o in g.output}
+                for n in g.node:
+                    used.update(n.input)
+                dead = [n for n in g.node if not any(o in used for o in n.output)]
+                if not dead:
+                    break
+                for n in dead:
+                    g.node.remove(n)
+        return m.SerializeToString()
+
+    def _session(self, H, W):
+        key = (H, W)
+        if key not in self.sessions:
+            so = self.ort.SessionOptions()
+            so.log_severity_level = 3
+            sess = None
+            if self.gpu:
+                try:
+                    sess = self.ort.InferenceSession(self._static_model(H, W), so, providers=self.gpu + ["CPUExecutionProvider"])
+                    sess.run(None, {sess.get_inputs()[0].name: np.zeros((1, 3, H, W), np.float32)})
+                except Exception as e:
+                    self._gpu_failed(e)
+                    sess = None
+            if sess is None:
+                sess = self.ort.InferenceSession(self.path, so, providers=["CPUExecutionProvider"])
+            self.sessions[key] = sess
+        return self.sessions[key]
+
+    def _gpu_failed(self, e):
+        self.gpu = []
+        self.sessions = {}
+        self.device = "procesor"
+        self.note = "Karta graficzna nie zadziałała, wykrywanie idzie na procesorze: " + str(e).splitlines()[0][:200]
 
     def _anchor(self, h, w, stride):
         key = (h, w, stride)
@@ -243,7 +298,15 @@ class FaceDetector:
         H, W = rgb.shape[:2]
         blob = (rgb.astype(np.float32) - 127.5) / 128.0
         blob = blob.transpose(2, 0, 1)[None]
-        outs = self.sess.run(None, {self.inp: blob})
+        sess = self._session(H, W)
+        feed = {sess.get_inputs()[0].name: blob}
+        try:
+            outs = sess.run(None, feed)
+        except Exception as e:
+            if not self.gpu:
+                raise
+            self._gpu_failed(e)
+            outs = self._session(H, W).run(None, feed)
         boxes, scores = [], []
         for i, s in enumerate(self.strides):
             sc = outs[i].reshape(-1)
@@ -668,6 +731,8 @@ def convert(info, prof, out_path, blur=None, progress=lambda ph, f: None, cancel
             thresh = 0.62 - blur["sensitivity"] / 100 * 0.4         # czułość 0..100 -> próg 0.62..0.22
             det = detector or FaceDetector()
             log(f"Wykrywanie twarzy: {det.device}, obraz {dw}×{dh}")
+            if det.note:
+                log(det.note)
             cmd = build_analysis_cmd(info, prof, dw, dh)
             p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  creationflags=NO_WINDOW, bufsize=dw * dh * 3)
@@ -769,7 +834,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QSplitter, QV
                                QPlainTextEdit, QToolButton)
 
 APP_NAME = "Konwerter filmów"
-VERSION = "1.0"
+VERSION = "1.1"
 GITHUB_REPO = "bari12pl/KonwerterFilmow"
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "KonwerterFilmow")
 CFG_FILE = os.path.join(CFG_DIR, "ustawienia.json")
@@ -1059,6 +1124,7 @@ class PreviewDialog(QDialog):
             pm = to_pixmap(np.ascontiguousarray(out))
             self.pic.setPixmap(pm.scaled(self.pic.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
             self.info.setText(f"Twarzy na tej klatce: {len(faces)}   •   wykrywanie: {self.holder.get().device}   •   "
+                              + (self.holder.get().note + "   •   " if self.holder.get().note else "") +
                               "Podgląd pokazuje jedną klatkę; w gotowym filmie twarze są śledzone między klatkami.")
         except Exception as e:
             self.pic.setText("Błąd podglądu:\n" + str(e))
