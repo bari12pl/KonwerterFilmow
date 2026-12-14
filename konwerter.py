@@ -93,7 +93,7 @@ def describe(info):
 # ---------------------------------------------------------------- profile
 CODECS = {"h264": "H.264 (wszędzie się odtworzy)", "h265": "H.265 / HEVC (mniejszy plik)",
           "copy": "Bez kodowania (tylko zmiana pojemnika/dźwięku)"}
-ENCODERS = {"cpu": "Procesor (najlepsza jakość)", "amd": "Karta AMD (dużo szybciej)"}
+ENCODERS = {"cpu": "Procesor (najlepsza jakość)", "gpu": "Karta graficzna (dużo szybciej)"}
 RESOLUTIONS = {"orig": "Jak w oryginale", "3840": "4K (3840)", "2560": "2,5K (2560)",
                "1920": "Full HD (1920)", "1280": "HD (1280)", "854": "Mały (854)"}
 FPS_OPTS = {"orig": "Jak w oryginale", "24": "24", "25": "25", "30": "30", "50": "50", "60": "60"}
@@ -122,7 +122,7 @@ BUILTIN_PROFILES = {
     "Mały plik – telefon / WhatsApp": dict(codec="h264", encoder="cpu", quality=26, speed="fast",
                                            resolution="1280", fps="30", depth="8", crop="orig",
                                            audio="aac128", container="mp4"),
-    "Szybko – karta AMD (H.265)": dict(codec="h265", encoder="amd", quality=22, speed="fast",
+    "Szybko – karta graficzna (H.265)": dict(codec="h265", encoder="gpu", quality=22, speed="fast",
                                        resolution="orig", fps="orig", depth="10", crop="orig",
                                        audio="aac320", container="mp4"),
 }
@@ -269,7 +269,13 @@ class FaceDetector:
             sess = None
             if self.gpu:
                 try:
-                    sess = self.ort.InferenceSession(self._static_model(H, W), so, providers=self.gpu + ["CPUExecutionProvider"])
+                    model = self._static_model(H, W)
+                    prov = [(p, {"performance_preference": "high_performance", "device_filter": "gpu"})
+                            if p == "DmlExecutionProvider" else p for p in self.gpu] + ["CPUExecutionProvider"]
+                    try:
+                        sess = self.ort.InferenceSession(model, so, providers=prov)
+                    except Exception:
+                        sess = self.ort.InferenceSession(model, so, providers=self.gpu + ["CPUExecutionProvider"])
                     sess.run(None, {sess.get_inputs()[0].name: np.zeros((1, 3, H, W), np.float32)})
                 except Exception as e:
                     self._gpu_failed(e)
@@ -535,23 +541,77 @@ def pre_filters(info, prof, crop, W, H, fps, for_blur):
     return f
 
 
-def video_codec_args(prof, depth, info):
+# ---------------------------------------------------------------- koder na karcie graficznej
+HW_VENDORS = (("nvenc", "NVIDIA"), ("amf", "AMD"), ("qsv", "Intel"))
+_hw_cache = {}
+_hw_lock = threading.Lock()
+
+
+def hw_encoder(codec, depth):
+    """Sprawdza, który koder sprzętowy działa na tym komputerze (NVIDIA, AMD albo Intel).
+    Zwraca (nazwa kodera, producent) albo (None, None)."""
+    key = (codec, depth)
+    with _hw_lock:
+        if key in _hw_cache:
+            return _hw_cache[key]
+        base = "hevc" if codec == "h265" else "h264"
+        pix = "p010le" if depth == 10 else "nv12"
+        found = (None, None)
+        for suf, vendor in HW_VENDORS:
+            name = f"{base}_{suf}"
+            args = [tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "color=c=gray:s=640x360:r=25:d=0.4", "-vf", f"format={pix}", "-c:v", name]
+            if depth == 10 and codec == "h265":
+                args += ["-profile:v", "main10"]
+            try:
+                r = run_quiet(args + ["-f", "null", "-"], timeout=30)
+                if r.returncode == 0:
+                    found = (name, vendor)
+                    break
+            except Exception:
+                pass
+        _hw_cache[key] = found
+        return found
+
+
+def gpu_name():
+    """Nazwa producenta karty, której koder działa (do wyświetlenia w oknie)."""
+    for c, d in (("h265", 8), ("h264", 8)):
+        n, v = hw_encoder(c, d)
+        if n:
+            return v
+    return None
+
+
+def video_codec_args(prof, depth, info, log=lambda s: None):
     c, enc, q, sp = prof["codec"], prof.get("encoder", "cpu"), int(prof["quality"]), prof.get("speed", "fast")
     a = []
     if c == "copy":
         return ["-c:v", "copy"]
-    if enc == "amd":
-        name = "hevc_amf" if c == "h265" else "h264_amf"
-        a += ["-c:v", name, "-quality", "quality" if sp in ("medium", "slow") else "balanced",
+    hw = None
+    if enc in ("gpu", "amd"):
+        hw, vendor = hw_encoder(c, depth)
+        if hw:
+            log(f"Kodowanie na karcie graficznej {vendor} ({hw})")
+        else:
+            log("Ta karta graficzna nie umie kodować tego formatu – koduje procesor.")
+    if hw and hw.endswith("_amf"):
+        a += ["-c:v", hw, "-quality", "quality" if sp in ("medium", "slow") else "balanced",
               "-rc", "cqp", "-qp_i", str(q), "-qp_p", str(min(51, q + 2))]
         if c == "h264":
             a += ["-qp_b", str(min(51, q + 4))]
-        if c == "h265" and depth == 10:
-            a += ["-profile:v", "main10"]
+    elif hw and hw.endswith("_nvenc"):
+        a += ["-c:v", hw, "-preset", "p6" if sp in ("medium", "slow") else "p4", "-tune", "hq",
+              "-rc", "vbr", "-cq", str(q), "-b:v", "0", "-spatial-aq", "1"]
+    elif hw and hw.endswith("_qsv"):
+        a += ["-c:v", hw, "-preset", "slower" if sp in ("medium", "slow") else "medium",
+              "-global_quality", str(q)]
     elif c == "h265":
         a += ["-c:v", "libx265", "-preset", sp, "-crf", str(q), "-x265-params", "log-level=error"]
     else:
         a += ["-c:v", "libx264", "-preset", sp, "-crf", str(q)]
+    if hw and c == "h265" and depth == 10:
+        a += ["-profile:v", "main10"]
     if c == "h265" and prof.get("container") in ("mp4", "mov"):
         a += ["-tag:v", "hvc1"]
     col = info.get("color", {})
@@ -563,7 +623,8 @@ def video_codec_args(prof, depth, info):
 
 
 def out_pix_fmt(prof, depth):
-    if prof.get("encoder") == "amd":
+    if prof.get("encoder") in ("gpu", "amd") and prof.get("codec") != "copy" and \
+            hw_encoder(prof["codec"], depth)[0]:
         return "p010le" if depth == 10 else "nv12"
     return "yuv420p10le" if depth == 10 else "yuv420p"
 
@@ -604,7 +665,7 @@ def blur_branch(effect, strength, W, H, pix):
     return f"scale={sw}:{sh}:flags=area,gblur=sigma=1.6:steps=2,scale={W}:{H}:flags=bicubic"
 
 
-def build_encode_cmd(info, prof, out_path, blur=None, mask_wh=None):
+def build_encode_cmd(info, prof, out_path, blur=None, mask_wh=None, log=lambda s: None):
     crop, W, H = plan_geometry(info, prof)
     fps = out_fps(info, prof)
     depth = out_depth(info, prof)
@@ -632,7 +693,7 @@ def build_encode_cmd(info, prof, out_path, blur=None, mask_wh=None):
     else:
         vf = ",".join(pre + [f"format={pix}"])
         cmd = ff + ["-map", "0:v:0", "-map", "0:a?", "-vf", vf]
-    cmd += video_codec_args(prof, depth, info) + audio_args(prof, info)
+    cmd += video_codec_args(prof, depth, info, log) + audio_args(prof, info)
     cmd += ["-map_metadata", "0", "-map_chapters", "-1"] + container_args(prof)
     cmd += ["-progress", "pipe:1", "-nostats", out_path]
     return cmd, fps
@@ -768,7 +829,7 @@ def convert(info, prof, out_path, blur=None, progress=lambda ph, f: None, cancel
         if blur:
             _, W, H = plan_geometry(info, prof)
             mw, mh = mask_size(W, H)
-        cmd, fps = build_encode_cmd(info, prof, tmp, blur, (mw, mh))
+        cmd, fps = build_encode_cmd(info, prof, tmp, blur, (mw, mh), log)
         log("ffmpeg " + " ".join(cmd[1:]))
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE if blur else subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
@@ -834,7 +895,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QSplitter, QV
                                QPlainTextEdit, QToolButton)
 
 APP_NAME = "Konwerter filmów"
-VERSION = "1.1"
+VERSION = "1.2"
 GITHUB_REPO = "bari12pl/KonwerterFilmow"
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "KonwerterFilmow")
 CFG_FILE = os.path.join(CFG_DIR, "ustawienia.json")
@@ -1141,14 +1202,22 @@ COLS = ["Plik", "Informacje", "Profil", "Twarze", "Stan"]
 
 
 class MainWindow(QMainWindow):
+    gpu_found = Signal(str)
+
     def __init__(self):
         super().__init__()
+        self.gpu_vendor = None
         self.cfg = load_cfg()
         self.cfg.setdefault("profiles", {})
         self.cfg.setdefault("blur", dict(BLUR_DEFAULTS))
         self.cfg.setdefault("out", {"mode": "obok", "folder": "", "suffix": "_nowy", "suffix_blur": "_bez_twarzy"})
         self.cfg.setdefault("last_profile", "Jak oryginał – najwyższa jakość")
         self.cfg.setdefault("auto_update", True)
+        for p in list(self.cfg["profiles"].values()) + [self.cfg.get("last_custom") or {}]:
+            if p.get("encoder") == "amd":
+                p["encoder"] = "gpu"
+        if self.cfg.get("last_profile") == "Szybko – karta AMD (H.265)":
+            self.cfg["last_profile"] = "Szybko – karta graficzna (H.265)"
         self.jobs = []
         self.worker = None
         self.holder = DetectorHolder()
@@ -1170,6 +1239,9 @@ class MainWindow(QMainWindow):
         self.fill_profiles()
         self.show_settings()
         QTimer.singleShot(4000, self.auto_check_update)
+        self.gpu_vendor = None
+        self.gpu_found.connect(self.on_gpu_found)
+        threading.Thread(target=lambda: self.gpu_found.emit(gpu_name() or ""), daemon=True).start()
         if not res_path("ffmpeg.exe") and not shutil.which("ffmpeg"):
             QTimer.singleShot(500, lambda: QMessageBox.warning(self, APP_NAME, "Nie znaleziono programu ffmpeg."))
 
@@ -1452,7 +1524,7 @@ class MainWindow(QMainWindow):
             if name not in self.all_profiles():
                 name = "Własne ustawienia"
             blur = self.cfg["blur"]
-            self.sel_label.setText("Ustawienia dla nowych filmów (zaznacz film na liście, żeby zmienić tylko jego)")
+            self.sel_label.setText("Nic nie jest zaznaczone – to ustawienia dla filmów, które dopiero dodasz. Kliknij film na liście, żeby zmienić jego ustawienia.")
         for k, cb in self.fields.items():
             i = cb.findData(prof.get(k))
             cb.setCurrentIndex(max(0, i))
@@ -1471,7 +1543,9 @@ class MainWindow(QMainWindow):
 
     def refresh_labels(self):
         self.q_label.setText("Jakość: " + quality_label(self.q_slider.value()) +
-                             ("" if self.fields["encoder"].currentData() == "cpu" else "  (karta AMD)"))
+                             ("" if self.fields["encoder"].currentData() == "cpu" else
+                              f"  (karta {self.gpu_vendor})" if self.gpu_vendor else
+                              "  (karta – sprawdzam…)" if self.gpu_vendor is None else "  (brak – zakoduje procesor)"))
         copy = self.fields["codec"].currentData() == "copy"
         for k in ("encoder", "speed", "resolution", "fps", "depth", "crop"):
             self.fields[k].setEnabled(not copy)
@@ -1668,6 +1742,8 @@ class MainWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
         self.update_empty()
+        if self.jobs and not self.sel_rows():
+            self.table.selectRow(len(self.jobs) - 1)
         if bad:
             QMessageBox.warning(self, APP_NAME, "Tych plików nie da się otworzyć:\n\n" + "\n".join(bad[:15]))
 
@@ -1826,6 +1902,13 @@ class MainWindow(QMainWindow):
             box.exec()
             if box.clickedButton() == b:
                 subprocess.Popen(["shutdown", "/a"], creationflags=NO_WINDOW)
+
+    def on_gpu_found(self, vendor):
+        self.gpu_vendor = vendor          # "" = brak kodera na karcie
+        i = self.fields["encoder"].findData("gpu")
+        self.fields["encoder"].setItemText(i, f"Karta graficzna {vendor} (dużo szybciej)" if vendor else
+                                           "Karta graficzna (niedostępna – zakoduje procesor)")
+        self.refresh_labels()
 
     # ---------- dziennik, aktualizacje, inne
     def add_log(self, s):
