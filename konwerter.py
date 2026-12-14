@@ -634,6 +634,8 @@ def audio_args(prof, info):
     if not info.get("acodec") or a == "none":
         return ["-an"]
     if a == "orig":
+        if info.get("merged"):
+            return ["-c:a", "aac", "-b:a", "320k"]
         ac, ct = info["acodec"], prof.get("container", "mp4")
         ok = ct in ("mkv", "mov") or ac in ("aac", "mp3", "ac3", "eac3", "alac", "opus", "flac")
         if ct == "mov" and ac in ("opus", "flac"):
@@ -665,16 +667,126 @@ def blur_branch(effect, strength, W, H, pix):
     return f"scale={sw}:{sh}:flags=area,gblur=sigma=1.6:steps=2,scale={W}:{H}:flags=bicubic"
 
 
+# ---------------------------------------------------------------- wejście: przycinanie i łączenie
+def work_info(sources):
+    """sources: lista (ścieżka, info, początek, koniec) – jeden film albo kilka do połączenia.
+    Zwraca opis „wirtualnego” filmu wejściowego: rozmiar i kl/s pierwszego, łączny czas."""
+    first = sources[0][1]
+    wi = dict(first)
+    segs, total = [], 0.0
+    for path, inf, st, en in sources:
+        st = max(0.0, float(st or 0))
+        en = float(en or 0)
+        if en <= st or en > inf["duration"]:
+            en = inf["duration"]
+        segs.append({"path": path, "info": inf, "start": st, "dur": max(0.04, en - st)})
+        total += max(0.04, en - st)
+    wi["sources"] = segs
+    wi["duration"] = total
+    wi["frames"] = int(total * wi["fps"])
+    wi["merged"] = len(segs) > 1
+    if wi["merged"]:
+        wi["vfr"] = True
+        wi["depth"] = max(sg["info"]["depth"] for sg in segs)
+        wi["acodec"] = "aac" if any(sg["info"].get("acodec") for sg in segs) else None
+        wi["color"] = {}
+    return wi
+
+
+def input_args(wi):
+    a = []
+    for sg in wi.get("sources") or [{"path": wi["path"], "info": wi, "start": 0, "dur": wi["duration"]}]:
+        trimmed = sg["start"] > 0.001 or sg["dur"] < sg["info"]["duration"] - 0.01
+        if sg["start"] > 0.001:
+            a += ["-ss", f"{sg['start']:.3f}"]
+        if trimmed:
+            a += ["-t", f"{sg['dur']:.3f}"]
+        a += ["-i", sg["path"]]
+    return a
+
+
+def _fps_str(f):
+    return f"{f:g}" if abs(f - round(f)) < 1e-3 else f"{f:.6f}"
+
+
+def source_graph(wi, want_audio, depth):
+    """Dla kilku filmów: część filtra, która skleja je w jeden (wyrównując rozmiar, kl/s i dźwięk).
+    Zwraca (początek filtra, etykieta obrazu, etykieta dźwięku albo None)."""
+    segs = wi.get("sources") or []
+    if len(segs) <= 1:
+        return "", "[0:v:0]", None
+    W0, H0, R = wi["width"], wi["height"], wi["fps"]
+    fmt = "yuv420p10le" if depth == 10 else "yuv420p"
+    parts, cat = [], ""
+    for i, sg in enumerate(segs):
+        parts.append(f"[{i}:v:0]scale={W0}:{H0}:force_original_aspect_ratio=decrease:flags=lanczos,"
+                     f"pad={W0}:{H0}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={_fps_str(R)},format={fmt},"
+                     f"setpts=PTS-STARTPTS[v{i}]")
+        if want_audio:
+            if sg["info"].get("acodec"):
+                parts.append(f"[{i}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                             f"apad,atrim=duration={sg['dur']:.3f},asetpts=PTS-STARTPTS[a{i}]")
+            else:
+                parts.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={sg['dur']:.3f},"
+                             f"aformat=sample_fmts=fltp[a{i}]")
+            cat += f"[v{i}][a{i}]"
+        else:
+            cat += f"[v{i}]"
+    parts.append(f"{cat}concat=n={len(segs)}:v=1:a={1 if want_audio else 0}[vc]" + ("[ac]" if want_audio else ""))
+    return ";".join(parts) + ";", "[vc]", ("[ac]" if want_audio else None)
+
+
+def copy_merge_problem(wi):
+    """Czy filmy da się połączyć bez kodowania (szybko, bez strat)? Zwraca opis przeszkody albo ''."""
+    segs = wi["sources"]
+    a = segs[0]["info"]
+    for sg in segs[1:]:
+        b = sg["info"]
+        if (b["vcodec"], b["width"], b["height"], b["pix_fmt"]) != (a["vcodec"], a["width"], a["height"], a["pix_fmt"]):
+            return "filmy mają różny format obrazu (kodek, rozmiar albo głębię)"
+        if abs(b["fps"] - a["fps"]) > 0.05:
+            return "filmy mają różną liczbę klatek na sekundę"
+        if b.get("acodec") != a.get("acodec"):
+            return "filmy mają różny dźwięk"
+    return ""
+
+
+def _concat_list(wi, path):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("ffconcat version 1.0\n")
+        for sg in wi["sources"]:
+            f.write("file '" + os.path.abspath(sg["path"]).replace("\\", "/").replace("'", "'\\''") + "'\n")
+            if sg["start"] > 0.001:
+                f.write(f"inpoint {sg['start']:.3f}\n")
+            if sg["start"] > 0.001 or sg["dur"] < sg["info"]["duration"] - 0.01:
+                f.write(f"outpoint {sg['start'] + sg['dur']:.3f}\n")
+
+
 def build_encode_cmd(info, prof, out_path, blur=None, mask_wh=None, log=lambda s: None):
     crop, W, H = plan_geometry(info, prof)
     fps = out_fps(info, prof)
     depth = out_depth(info, prof)
-    ff = [tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y"] + ([] if blur else ["-nostdin"]) + \
-         ["-i", info["path"]]
+    segs = info.get("sources") or []
+    n = max(1, len(segs))
+    ff = [tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y"] + ([] if blur else ["-nostdin"])
     if prof["codec"] == "copy":
-        cmd = ff + ["-map", "0:v:0", "-map", "0:a?", "-c:v", "copy"] + audio_args(prof, info) + \
-              ["-map_metadata", "0"] + container_args(prof)
+        if n > 1:
+            prob = copy_merge_problem(info)
+            if prob:
+                raise RuntimeError("Tych filmów nie da się połączyć bez kodowania – " + prob +
+                                   ".\nWybierz kodek H.264 albo H.265.")
+            lst = out_path + ".lista.txt"
+            _concat_list(info, lst)
+            inp = ["-f", "concat", "-safe", "0", "-i", lst]
+        else:
+            inp = input_args(info)
+        cmd = ff + inp + ["-map", "0:v:0", "-map", "0:a?", "-c:v", "copy"] + audio_args(prof, dict(info, merged=False)) + \
+            ["-map_metadata", "0"] + container_args(prof)
         return cmd + ["-progress", "pipe:1", "-nostats", out_path], fps
+    ff += input_args(info)
+    want_audio = prof.get("audio") != "none" and bool(info.get("acodec"))
+    prefix, vlab, alab = source_graph(info, want_audio, depth)
+    amap = ["-map", alab] if alab else ["-map", "0:a?"]
     pre = pre_filters(info, prof, crop, W, H, fps, bool(blur))
     pix = out_pix_fmt(prof, depth)
     if blur:
@@ -684,12 +796,15 @@ def build_encode_cmd(info, prof, out_path, blur=None, mask_wh=None, log=lambda s
         ff += ["-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{mw}x{mh}", "-framerate", f"{fps:.6f}",
                "-i", "pipe:0"]
         chain = ",".join(pre + [f"format={work}", "split[a][b]"])
-        fc = (f"[0:v:0]{chain};"
+        fc = (f"{prefix}{vlab}{chain};"
               f"[b]{blur_branch(blur['effect'], blur['strength'], W, H, work)}[bl];"
-              f"[1:v]scale={W}:{H}:flags=bicubic,format={gray},"
+              f"[{n}:v]scale={W}:{H}:flags=bicubic,format={gray},"
               f"mergeplanes=map0s=0:map0p=0:map1s=0:map1p=0:map2s=0:map2p=0:format={work}[m];"
               f"[a][bl][m]maskedmerge,format={pix}[v]")
-        cmd = ff + ["-filter_complex", fc, "-map", "[v]", "-map", "0:a?"]
+        cmd = ff + ["-filter_complex", fc, "-map", "[v]"] + amap
+    elif prefix:
+        fc = f"{prefix}{vlab}" + ",".join(pre + [f"format={pix}"]) + "[v]"
+        cmd = ff + ["-filter_complex", fc, "-map", "[v]"] + amap
     else:
         vf = ",".join(pre + [f"format={pix}"])
         cmd = ff + ["-map", "0:v:0", "-map", "0:a?", "-vf", vf]
@@ -702,23 +817,129 @@ def build_encode_cmd(info, prof, out_path, blur=None, mask_wh=None, log=lambda s
 def build_analysis_cmd(info, prof, dw, dh):
     crop, W, H = plan_geometry(info, prof)
     fps = out_fps(info, prof)
+    depth = out_depth(info, prof)
+    prefix, vlab, _ = source_graph(info, False, depth)
     pre = [x for x in pre_filters(info, prof, crop, W, H, fps, True) if not x.startswith("scale=")]
-    vf = ",".join(pre + [f"scale={dw}:{dh}:flags=area", "format=rgb24"])
-    return [tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin", "-i", info["path"],
-            "-map", "0:v:0", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+    chain = ",".join(pre + [f"scale={dw}:{dh}:flags=area", "format=rgb24"])
+    return [tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin"] + input_args(info) + \
+        ["-filter_complex", f"{prefix}{vlab}{chain}[o]", "-map", "[o]", "-f", "rawvideo", "-pix_fmt", "rgb24",
+         "pipe:1"]
+
+
+def locate(wi, t):
+    """Czas w gotowym filmie -> (plik, info, czas w tym pliku)."""
+    segs = wi.get("sources") or [{"path": wi["path"], "info": wi, "start": 0.0, "dur": wi["duration"]}]
+    for sg in segs:
+        if t < sg["dur"] or sg is segs[-1]:
+            return sg["path"], sg["info"], sg["start"] + min(max(0.0, t), max(0.0, sg["dur"] - 0.05))
+        t -= sg["dur"]
 
 
 def grab_frame(info, prof, t, max_w=1280):
-    """Jedna klatka (RGB) z czasu t, po przycięciu – do podglądu."""
+    """Jedna klatka (RGB) z czasu t gotowego filmu, po przycięciu kadru – do podglądu."""
     crop, W, H = plan_geometry(info, prof)
     s = min(1.0, max_w / W)
     w, h = _even(W * s), _even(H * s)
-    vf = ",".join(([crop] if crop else []) + [f"scale={w}:{h}:flags=area", "format=rgb24"])
-    r = run_quiet([tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-ss", f"{t:.3f}", "-i", info["path"],
+    path, inf, lt = locate(info, t)
+    f = []
+    if info.get("merged") and (inf["width"], inf["height"]) != (info["width"], info["height"]):
+        f.append(f"scale={info['width']}:{info['height']}:force_original_aspect_ratio=decrease,"
+                 f"pad={info['width']}:{info['height']}:(ow-iw)/2:(oh-ih)/2")
+    if crop:
+        f.append(crop)
+    vf = ",".join(f + [f"scale={w}:{h}:flags=area", "format=rgb24"])
+    r = run_quiet([tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-ss", f"{lt:.3f}", "-i", path,
                    "-frames:v", "1", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
     if len(r.stdout) < w * h * 3:
         return None
     return np.frombuffer(r.stdout[:w * h * 3], np.uint8).reshape(h, w, 3).copy()
+
+
+# ---------------------------------------------------------------- ręcznie zaznaczone obszary
+def _make_tracker():
+    for name in ("TrackerCSRT_create", "TrackerKCF_create", "TrackerMIL_create"):
+        f = getattr(cv2, name, None) or getattr(getattr(cv2, "legacy", None), name, None)
+        if f:
+            try:
+                return f()
+            except Exception:
+                continue
+    return None
+
+
+class ManualTracker:
+    """Ręcznie zaznaczone twarze/obszary: stałe albo śledzone (z podpięciem do wykrytych twarzy)."""
+
+    def __init__(self, regions, fps):
+        self.regions = [dict(r) for r in (regions or [])]
+        self.fps = fps
+        self.state = {}
+        self.out = {}
+
+    def step(self, t, frame, dets):
+        if not self.regions:
+            return
+        ts = t / self.fps
+        H, W = frame.shape[:2]
+        for k, r in enumerate(self.regions):
+            t1 = r.get("t1") or 1e12
+            if ts + 1e-6 < r["t0"] or ts > t1:
+                self.state.pop(k, None)
+                continue
+            box = (r["x"], r["y"], r["w"], r["h"])
+            if r.get("track", True):
+                st = self.state.get(k)
+                if st is None:
+                    trk = _make_tracker()
+                    if trk is not None:
+                        try:
+                            trk.init(np.ascontiguousarray(frame), tuple(int(v) for v in
+                                     (box[0] * W, box[1] * H, max(4, box[2] * W), max(4, box[3] * H))))
+                        except Exception:
+                            trk = None
+                    st = self.state[k] = {"trk": trk, "box": box, "n": 0}
+                else:
+                    st["n"] += 1
+                    if st["trk"] is not None:
+                        try:
+                            ok, bb = st["trk"].update(np.ascontiguousarray(frame))
+                        except Exception:
+                            ok, bb = False, None
+                        if ok:
+                            st["box"] = (bb[0] / W, bb[1] / H, bb[2] / W, bb[3] / H)
+                    # podepnij do wykrytej twarzy, jeśli pokrywa się z polem
+                    bx = st["box"]
+                    best, bi = 0.3, None
+                    for d in dets:
+                        iou = _iou((bx[0], bx[1], bx[0] + bx[2], bx[1] + bx[3]), d[:4])
+                        if iou > best:
+                            best, bi = iou, d
+                    if bi is not None:
+                        st["box"] = (bi[0], bi[1], bi[2] - bi[0], bi[3] - bi[1])
+                        if st["n"] % 10 == 0 and st["trk"] is not None:
+                            try:
+                                st["trk"] = _make_tracker()
+                                st["trk"].init(np.ascontiguousarray(frame), tuple(int(v) for v in (
+                                    st["box"][0] * W, st["box"][1] * H, max(4, st["box"][2] * W),
+                                    max(4, st["box"][3] * H))))
+                            except Exception:
+                                pass
+                box = st["box"]
+            self.out.setdefault(k, []).append((t, box[0] + box[2] / 2, box[1] + box[3] / 2, box[2], box[3]))
+
+    def add_to(self, tracks):
+        for k, rows in self.out.items():
+            if not rows:
+                continue
+            a = np.array(rows, dtype=np.float64)
+            if len(a) >= 5:
+                kern = np.ones(5) / 5
+                for c in (1, 2, 3, 4):
+                    a[:, c] = np.convolve(np.pad(a[:, c], 2, mode="edge"), kern, mode="valid")
+            for t, cx, cy, w, h in a:
+                t = int(t)
+                if 0 <= t < len(tracks):
+                    tracks[t].append((cx, cy, w * 1.1, h * 1.1))
 
 
 def preview_effect(rgb, faces, blur):
@@ -799,6 +1020,9 @@ def convert(info, prof, out_path, blur=None, progress=lambda ph, f: None, cancel
                                  creationflags=NO_WINDOW, bufsize=dw * dh * 3)
             procs.append(p)
             fsz = dw * dh * 3
+            manual = ManualTracker(blur.get("manual"), fps)
+            if manual.regions:
+                log(f"Ręcznie zaznaczonych obszarów: {len(manual.regions)}")
             expected = max(1, int(info["duration"] * fps))
             dets = []
             while True:
@@ -812,6 +1036,7 @@ def convert(info, prof, out_path, blur=None, progress=lambda ph, f: None, cancel
                     d = d.copy()
                     d[:, [0, 2]] /= dw
                     d[:, [1, 3]] /= dh
+                manual.step(len(dets), fr, d)
                 dets.append(d)
                 if len(dets) % 5 == 0:
                     progress("analiza", min(1.0, len(dets) / expected))
@@ -822,6 +1047,7 @@ def convert(info, prof, out_path, blur=None, progress=lambda ph, f: None, cancel
             n_faces = sum(len(d) for d in dets)
             log(f"Klatek: {len(dets)}, wykryć twarzy: {n_faces}")
             tracks = build_tracks(dets, fps, thresh)
+            manual.add_to(tracks)
             progress("analiza", 1.0)
 
         # ---- przebieg 2: kodowanie
@@ -865,7 +1091,7 @@ def convert(info, prof, out_path, blur=None, progress=lambda ph, f: None, cancel
         progress("kodowanie", 1.0)
         os.replace(tmp, out_path)
         try:
-            st = os.stat(info["path"])
+            st = os.stat((info.get("sources") or [{"path": info["path"]}])[0]["path"])
             os.utime(out_path, (st.st_atime, st.st_mtime))     # zachowaj datę nagrania pliku
         except Exception:
             pass
@@ -877,11 +1103,12 @@ def convert(info, prof, out_path, blur=None, progress=lambda ph, f: None, cancel
                     p.kill()
                 except Exception:
                     pass
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except Exception:
-                pass
+        for f in (tmp, tmp + ".lista.txt"):
+            if os.path.exists(f):
+                try:
+                    os.remove(f)
+                except Exception:
+                    pass
 
 # ================================================================ OKNO PROGRAMU
 import datetime
@@ -895,7 +1122,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QSplitter, QV
                                QPlainTextEdit, QToolButton)
 
 APP_NAME = "Konwerter filmów"
-VERSION = "1.2"
+VERSION = "1.3"
 GITHUB_REPO = "bari12pl/KonwerterFilmow"
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "KonwerterFilmow")
 CFG_FILE = os.path.join(CFG_DIR, "ustawienia.json")
@@ -1025,15 +1252,44 @@ def download_and_install(parent, info):
 
 
 # ---------------------------------------------------------------- zadania w kolejce
+def tfmt(t):
+    t = max(0.0, t)
+    return f"{int(t // 3600)}:{int(t % 3600 // 60):02d}:{t % 60:04.1f}" if t >= 3600 else f"{int(t // 60)}:{t % 60:04.1f}"
+
+
 class Job:
     def __init__(self, path, info, prof_name, prof, blur):
         self.path, self.info = path, info
         self.prof_name, self.prof = prof_name, dict(prof)
         self.blur = dict(blur)
+        self.blur["manual"] = []
+        self.start, self.end = 0.0, 0.0     # przycięcie (0 = bez)
+        self.parts = None                   # przy łączeniu: lista (ścieżka, info, początek, koniec)
+        self.merge_name = ""
         self.state = "czeka"       # czeka / pracuje / gotowe / błąd / przerwane
         self.status = "Czeka"
         self.out = ""
         self.error = ""
+
+    def work(self):
+        return work_info(self.parts or [(self.path, self.info, self.start, self.end)])
+
+    def trimmed(self):
+        return self.start > 0.001 or (self.end and self.end < self.info["duration"] - 0.01)
+
+    def title(self):
+        if self.parts:
+            return f"🔗 {self.merge_name} ({len(self.parts)} filmy)"
+        return ("✂ " if self.trimmed() else "") + os.path.basename(self.path)
+
+    def details(self):
+        if self.parts:
+            d = self.work()["duration"]
+            return f"Połączone: {len(self.parts)} filmy, razem {tfmt(d)}"
+        t = describe(self.info)
+        if self.trimmed():
+            t += f"  ✂ {tfmt(self.start)}–{tfmt(self.end or self.info['duration'])}"
+        return t
 
 
 class Worker(QThread):
@@ -1051,6 +1307,11 @@ class Worker(QThread):
         src = job.path
         ext = "." + job.prof.get("container", "mp4")
         name = os.path.splitext(os.path.basename(src))[0]
+        if job.parts:
+            return unique_path(os.path.join(self.out_cfg.get("folder") if self.out_cfg.get("mode") == "folder"
+                                            and self.out_cfg.get("folder") else os.path.dirname(src),
+                                            job.merge_name + ("_bez_twarzy" if job.blur.get("enabled")
+                                                              and job.prof["codec"] != "copy" else "") + ext))
         suffix = self.out_cfg.get("suffix", "_nowy")
         if job.blur.get("enabled") and job.prof["codec"] != "copy":
             suffix = self.out_cfg.get("suffix_blur", "_bez_twarzy")
@@ -1088,7 +1349,7 @@ class Worker(QThread):
                     if job.blur.get("enabled") and job.prof["codec"] != "copy":
                         self.job_progress.emit(row, "analiza", 0.0, "Wczytywanie wykrywacza twarzy…")
                         det = self.holder.get()
-                    convert(job.info, job.prof, out, job.blur, prog, self.cancel, det, self.log.emit)
+                    convert(job.work(), job.prof, out, job.blur, prog, self.cancel, det, self.log.emit)
                     job.out = out
                     self.job_done.emit(row, True, out)
                 except Cancelled:
@@ -1119,12 +1380,249 @@ def to_pixmap(rgb):
     return QPixmap.fromImage(img)
 
 
+class ImageView(QLabel):
+    """Obraz klatki, na którym można zaznaczyć prostokąt myszką."""
+    drawn = Signal(float, float, float, float)        # x, y, w, h w ułamkach obrazu
+
+    def __init__(self):
+        super().__init__(alignment=Qt.AlignCenter)
+        self.setMinimumSize(640, 360)
+        self.setStyleSheet("background:#111;")
+        self.setMouseTracking(True)
+        self.base = None
+        self.p0 = self.p1 = None
+        self.draw_enabled = True
+
+    def set_image(self, pm):
+        self.base = pm
+        self._update()
+
+    def _rect(self):
+        if not self.base:
+            return None
+        sc = self.base.scaled(self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        x0 = (self.width() - sc.width()) // 2
+        y0 = (self.height() - sc.height()) // 2
+        return x0, y0, sc.width(), sc.height(), sc
+
+    def _update(self):
+        r = self._rect()
+        if not r:
+            return
+        x0, y0, w, h, sc = r
+        if self.p0 and self.p1:
+            sc = QPixmap(sc)
+            p = QPainter(sc)
+            p.setPen(QPen(QColor("#ffcc33"), 2, Qt.DashLine))
+            p.drawRect(min(self.p0[0], self.p1[0]) - x0, min(self.p0[1], self.p1[1]) - y0,
+                       abs(self.p1[0] - self.p0[0]), abs(self.p1[1] - self.p0[1]))
+            p.end()
+        self.setPixmap(sc)
+
+    def mousePressEvent(self, e):
+        if self.draw_enabled and e.button() == Qt.LeftButton and self.base:
+            self.p0 = self.p1 = (e.position().x(), e.position().y())
+
+    def mouseMoveEvent(self, e):
+        if self.p0:
+            self.p1 = (e.position().x(), e.position().y())
+            self._update()
+
+    def mouseReleaseEvent(self, e):
+        if not self.p0:
+            return
+        x0, y0, w, h, _ = self._rect()
+        ax, ay = sorted((self.p0[0], self.p1[0])), sorted((self.p0[1], self.p1[1]))
+        self.p0 = self.p1 = None
+        self._update()
+        if ax[1] - ax[0] < 6 or ay[1] - ay[0] < 6:
+            return
+        fx = lambda v: min(1.0, max(0.0, (v - x0) / w))
+        fy = lambda v: min(1.0, max(0.0, (v - y0) / h))
+        self.drawn.emit(fx(ax[0]), fy(ay[0]), fx(ax[1]) - fx(ax[0]), fy(ay[1]) - fy(ay[0]))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._update()
+
+
+class RegionDialog(QDialog):
+    def __init__(self, parent, t, dur):
+        super().__init__(parent)
+        self.setWindowTitle("Ręczne rozmycie")
+        g = QGridLayout(self)
+        from PySide6.QtWidgets import QDoubleSpinBox
+        self.t0 = QDoubleSpinBox()
+        self.t1 = QDoubleSpinBox()
+        for w in (self.t0, self.t1):
+            w.setRange(0, dur)
+            w.setDecimals(1)
+            w.setSuffix(" s")
+        self.t0.setValue(t)
+        self.t1.setValue(dur)
+        self.track = QCheckBox("Śledź ruch (twarz albo przedmiot się przesuwa)")
+        self.track.setChecked(True)
+        g.addWidget(QLabel("Rozmywaj od:"), 0, 0)
+        g.addWidget(self.t0, 0, 1)
+        g.addWidget(QLabel("do:"), 1, 0)
+        g.addWidget(self.t1, 1, 1)
+        g.addWidget(self.track, 2, 0, 1, 2)
+        hint = QLabel("Zaznaczaj na klatce, od której ma się zaczynać rozmycie.\n"
+                      "Bez śledzenia rozmyte będzie zawsze to samo miejsce kadru.")
+        hint.setStyleSheet("color:#9aa4ae;")
+        g.addWidget(hint, 3, 0, 1, 2)
+        b = QHBoxLayout()
+        ok, no = QPushButton("Dodaj"), QPushButton("Anuluj")
+        ok.clicked.connect(self.accept)
+        no.clicked.connect(self.reject)
+        b.addStretch(1)
+        b.addWidget(ok)
+        b.addWidget(no)
+        g.addLayout(b, 4, 0, 1, 2)
+
+
 class PreviewDialog(QDialog):
     def __init__(self, parent, job, holder):
         super().__init__(parent)
         self.job, self.holder = job, holder
-        self.setWindowTitle("Podgląd rozmywania – " + os.path.basename(job.path))
-        self.resize(1100, 760)
+        self.wi = job.work()
+        self.setWindowTitle("Podgląd rozmywania – " + job.title())
+        self.resize(1200, 800)
+        root = QHBoxLayout(self)
+        lay = QVBoxLayout()
+        root.addLayout(lay, 1)
+        self.pic = ImageView()
+        self.pic.drawn.connect(self.add_region)
+        lay.addWidget(self.pic, 1)
+        row = QHBoxLayout()
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(0, max(1, int(self.wi["duration"] * 10)))
+        self.slider.setValue(self.slider.maximum() // 3)
+        self.tlabel = QLabel()
+        self.boxes = QCheckBox("Pokaż ramki")
+        row.addWidget(self.slider, 1)
+        row.addWidget(self.tlabel)
+        row.addWidget(self.boxes)
+        lay.addLayout(row)
+        self.info = QLabel()
+        self.info.setWordWrap(True)
+        self.info.setStyleSheet("color:#9aa4ae;")
+        lay.addWidget(self.info)
+
+        side = QVBoxLayout()
+        root.addLayout(side)
+        t = QLabel("<b>Twarz nie została rozmyta?</b><br>Zaznacz ją myszką na obrazie "
+                   "(przeciągnij prostokąt). Program będzie ją śledził przez film.")
+        t.setWordWrap(True)
+        t.setFixedWidth(250)
+        side.addWidget(t)
+        side.addWidget(QLabel("Ręcznie zaznaczone:"))
+        from PySide6.QtWidgets import QListWidget
+        self.lst = QListWidget()
+        self.lst.setFixedWidth(250)
+        self.lst.itemDoubleClicked.connect(self.goto_region)
+        side.addWidget(self.lst, 1)
+        b = QPushButton("Usuń zaznaczone")
+        b.clicked.connect(self.del_region)
+        side.addWidget(b)
+        close = QPushButton("Gotowe")
+        close.clicked.connect(self.accept)
+        side.addWidget(close)
+
+        self.timer = QTimer(self, singleShot=True, interval=250)
+        self.timer.timeout.connect(self.render)
+        self.slider.valueChanged.connect(lambda _: self.timer.start())
+        self.boxes.toggled.connect(lambda _: self.render())
+        self.fill_list()
+        QTimer.singleShot(100, self.render)
+
+    def regions(self):
+        return self.job.blur.setdefault("manual", [])
+
+    def fill_list(self):
+        self.lst.clear()
+        for r in self.regions():
+            end = tfmt(r["t1"]) if r.get("t1") else "koniec"
+            self.lst.addItem(f"{tfmt(r['t0'])} – {end}   " + ("śledzony" if r.get("track", True) else "stały"))
+
+    def add_region(self, x, y, w, h):
+        t = self.slider.value() / 10
+        d = RegionDialog(self, t, self.wi["duration"])
+        if d.exec() != QDialog.Accepted:
+            return
+        t1 = d.t1.value()
+        self.regions().append(dict(t0=d.t0.value(), t1=0 if t1 >= self.wi["duration"] - 0.05 else t1,
+                                   x=x, y=y, w=w, h=h, track=d.track.isChecked()))
+        if not self.job.blur.get("enabled"):
+            self.job.blur["enabled"] = True
+        self.fill_list()
+        self.render()
+
+    def del_region(self):
+        i = self.lst.currentRow()
+        if i >= 0:
+            del self.regions()[i]
+            self.fill_list()
+            self.render()
+
+    def goto_region(self, item):
+        r = self.regions()[self.lst.row(item)]
+        self.slider.setValue(int(r["t0"] * 10))
+
+    def render(self):
+        t = self.slider.value() / 10
+        self.tlabel.setText(tfmt(t))
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            j, wi = self.job, self.wi
+            crop, W, H = plan_geometry(wi, j.prof)
+            dw, dh = detection_size(W, H, j.blur["accuracy"])
+            frame = grab_frame(wi, j.prof, t, max_w=dw)
+            if frame is None:
+                self.pic.setText("Nie udało się odczytać klatki.")
+                return
+            det_in = cv2.resize(frame, (dw, dh), interpolation=cv2.INTER_AREA)
+            thresh = 0.62 - j.blur["sensitivity"] / 100 * 0.4
+            det = self.holder.get()
+            d = detect_frame(det, det_in, j.blur["accuracy"], thresh)
+            faces = [((x1 + x2) / 2 / dw, (y1 + y2) / 2 / dh, (x2 - x1) / dw, (y2 - y1) / dh)
+                     for x1, y1, x2, y2, s in d]
+            man = [r for r in self.regions() if r["t0"] - 0.05 <= t <= (r.get("t1") or 1e12)]
+            mfaces = [(r["x"] + r["w"] / 2, r["y"] + r["h"] / 2, r["w"] * 1.1, r["h"] * 1.1) for r in man]
+            show = frame
+            if show.shape[1] > 1600:
+                s = 1600 / show.shape[1]
+                show = cv2.resize(show, (_even(show.shape[1] * s), _even(show.shape[0] * s)),
+                                  interpolation=cv2.INTER_AREA)
+            out = preview_effect(show, faces + mfaces, j.blur) if j.blur.get("enabled") else show.copy()
+            if self.boxes.isChecked():
+                h, w = out.shape[:2]
+                for (cx, cy, fw, fh), dd in zip(faces, d):
+                    cv2.rectangle(out, (int((cx - fw / 2) * w), int((cy - fh / 2) * h)),
+                                  (int((cx + fw / 2) * w), int((cy + fh / 2) * h)), (80, 220, 120), 2)
+                for r in man:
+                    cv2.rectangle(out, (int(r["x"] * w), int(r["y"] * h)),
+                                  (int((r["x"] + r["w"]) * w), int((r["y"] + r["h"]) * h)), (255, 204, 51), 2)
+            self.pic.set_image(to_pixmap(np.ascontiguousarray(out)))
+            note = det.note + "   •   " if det.note else ""
+            self.info.setText(f"Twarzy na tej klatce: {len(faces)}" + (f" + ręcznie: {len(man)}" if man else "") +
+                              f"   •   wykrywanie: {det.device}   •   {note}"
+                              "Ramki: zielone – wykryte, żółte – zaznaczone ręcznie. Ręczne obszary śledzone "
+                              "pokazane są tu w miejscu zaznaczenia; w filmie przesuwają się razem z twarzą.")
+        except Exception as e:
+            self.pic.setText("Błąd podglądu:\n" + str(e))
+        finally:
+            QApplication.restoreOverrideCursor()
+
+
+class TrimDialog(QDialog):
+    def __init__(self, parent, job):
+        super().__init__(parent)
+        self.job = job
+        self.setWindowTitle("Przycinanie – " + os.path.basename(job.path))
+        self.resize(1000, 700)
+        self.dur = job.info["duration"]
+        self.a, self.b = job.start, (job.end or self.dur)
         lay = QVBoxLayout(self)
         self.pic = QLabel(alignment=Qt.AlignCenter)
         self.pic.setMinimumSize(640, 360)
@@ -1132,69 +1630,132 @@ class PreviewDialog(QDialog):
         lay.addWidget(self.pic, 1)
         row = QHBoxLayout()
         self.slider = QSlider(Qt.Horizontal)
-        self.slider.setRange(0, max(1, int(job.info["duration"] * 10)))
-        self.slider.setValue(self.slider.maximum() // 3)
-        self.tlabel = QLabel()
-        self.boxes = QCheckBox("Pokaż ramki wykrytych twarzy")
-        self.boxes.setChecked(False)
+        self.slider.setRange(0, max(1, int(self.dur * 10)))
+        self.tl = QLabel()
         row.addWidget(self.slider, 1)
-        row.addWidget(self.tlabel)
-        row.addWidget(self.boxes)
+        row.addWidget(self.tl)
         lay.addLayout(row)
-        self.info = QLabel("Przesuń suwak, żeby sprawdzić inne miejsce filmu. Podgląd pokazuje jedną klatkę; "
-                           "w gotowym filmie twarze są śledzone między klatkami.")
-        self.info.setWordWrap(True)
-        self.info.setStyleSheet("color:#9aa4ae;")
-        lay.addWidget(self.info)
-        self.timer = QTimer(self, singleShot=True, interval=250)
+        btn = QHBoxLayout()
+        b1 = QPushButton("⟦ Początek tutaj")
+        b2 = QPushButton("Koniec tutaj ⟧")
+        b3 = QPushButton("Idź do początku")
+        b4 = QPushButton("Idź do końca")
+        b5 = QPushButton("Cały film")
+        b1.clicked.connect(lambda: self.set_mark(0))
+        b2.clicked.connect(lambda: self.set_mark(1))
+        b3.clicked.connect(lambda: self.slider.setValue(int(self.a * 10)))
+        b4.clicked.connect(lambda: self.slider.setValue(int(self.b * 10)))
+        b5.clicked.connect(self.reset)
+        for b in (b1, b2, b3, b4, b5):
+            btn.addWidget(b)
+        btn.addStretch(1)
+        lay.addLayout(btn)
+        self.sel = QLabel()
+        self.sel.setStyleSheet("font-weight:bold;")
+        lay.addWidget(self.sel)
+        hint = QLabel("Przy kodeku „Bez kodowania” film da się przyciąć tylko w najbliższym miejscu klatki "
+                      "kluczowej (zwykle do 1 sekundy dokładności). Przy H.264/H.265 cięcie jest co do klatki.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#9aa4ae;")
+        lay.addWidget(hint)
+        ok = QHBoxLayout()
+        bo, bc = QPushButton("Zapisz przycięcie"), QPushButton("Anuluj")
+        bo.setStyleSheet("font-weight:bold;")
+        bo.clicked.connect(self.accept)
+        bc.clicked.connect(self.reject)
+        ok.addStretch(1)
+        ok.addWidget(bo)
+        ok.addWidget(bc)
+        lay.addLayout(ok)
+        self.timer = QTimer(self, singleShot=True, interval=200)
         self.timer.timeout.connect(self.render)
-        self.slider.valueChanged.connect(lambda _: self.timer.start())
-        self.boxes.toggled.connect(lambda _: self.render())
+        self.slider.valueChanged.connect(lambda _: (self.tl.setText(tfmt(self.slider.value() / 10)), self.timer.start()))
+        self.slider.setValue(int(self.a * 10))
+        self.upd()
         QTimer.singleShot(100, self.render)
+
+    def set_mark(self, which):
+        t = self.slider.value() / 10
+        if which == 0:
+            self.a = min(t, self.b - 0.5)
+        else:
+            self.b = max(t, self.a + 0.5)
+        self.upd()
+
+    def reset(self):
+        self.a, self.b = 0.0, self.dur
+        self.upd()
+
+    def upd(self):
+        self.sel.setText(f"Zostaje: {tfmt(self.a)} – {tfmt(self.b)}   (długość {tfmt(self.b - self.a)})")
 
     def render(self):
         t = self.slider.value() / 10
-        self.tlabel.setText(f"{int(t // 60)}:{t % 60:04.1f}")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            j = self.job
-            crop, W, H = plan_geometry(j.info, j.prof)
-            dw, dh = detection_size(W, H, j.blur["accuracy"])
-            frame = grab_frame(j.info, j.prof, t, max_w=dw)
-            if frame is None:
-                self.pic.setText("Nie udało się odczytać klatki.")
-                return
-            det_in = cv2.resize(frame, (dw, dh), interpolation=cv2.INTER_AREA)
-            thresh = 0.62 - j.blur["sensitivity"] / 100 * 0.4
-            d = detect_frame(self.holder.get(), det_in, j.blur["accuracy"], thresh)
-            faces = [((x1 + x2) / 2 / dw, (y1 + y2) / 2 / dh, (x2 - x1) / dw, (y2 - y1) / dh)
-                     for x1, y1, x2, y2, s in d]
-            show = frame
-            if show.shape[1] > 1600:
-                s = 1600 / show.shape[1]
-                show = cv2.resize(show, (_even(show.shape[1] * s), _even(show.shape[0] * s)),
-                                  interpolation=cv2.INTER_AREA)
-            out = preview_effect(show, faces, j.blur) if j.blur.get("enabled", True) else show.copy()
-            if self.boxes.isChecked():
-                h, w = out.shape[:2]
-                for (cx, cy, fw, fh), dd in zip(faces, d):
-                    cv2.rectangle(out, (int((cx - fw / 2) * w), int((cy - fh / 2) * h)),
-                                  (int((cx + fw / 2) * w), int((cy + fh / 2) * h)), (80, 220, 120), 2)
-                    cv2.putText(out, f"{dd[4]:.2f}", (int((cx - fw / 2) * w), int((cy - fh / 2) * h) - 4),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (80, 220, 120), 1, cv2.LINE_AA)
-            pm = to_pixmap(np.ascontiguousarray(out))
+        self.tl.setText(tfmt(t))
+        prof = dict(self.job.prof, crop="orig")
+        fr = grab_frame(work_info([(self.job.path, self.job.info, 0, 0)]), prof, t, max_w=1280)
+        if fr is not None:
+            pm = to_pixmap(fr)
             self.pic.setPixmap(pm.scaled(self.pic.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
-            self.info.setText(f"Twarzy na tej klatce: {len(faces)}   •   wykrywanie: {self.holder.get().device}   •   "
-                              + (self.holder.get().note + "   •   " if self.holder.get().note else "") +
-                              "Podgląd pokazuje jedną klatkę; w gotowym filmie twarze są śledzone między klatkami.")
-        except Exception as e:
-            self.pic.setText("Błąd podglądu:\n" + str(e))
-        finally:
-            QApplication.restoreOverrideCursor()
 
-    def resizeEvent(self, e):
-        super().resizeEvent(e)
-        self.timer.start()
+
+class MergeDialog(QDialog):
+    def __init__(self, parent, jobs):
+        super().__init__(parent)
+        self.setWindowTitle("Połącz filmy w jeden")
+        self.resize(560, 420)
+        from PySide6.QtWidgets import QListWidget, QListWidgetItem
+        self.jobs = list(jobs)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("Kolejność w gotowym filmie (przeciągnij myszką albo użyj strzałek):"))
+        self.lst = QListWidget()
+        self.lst.setDragDropMode(QAbstractItemView.InternalMove)
+        for j in self.jobs:
+            it = QListWidgetItem(j.title() + "   " + tfmt(j.work()["duration"]))
+            it.setData(Qt.UserRole, j)
+            self.lst.addItem(it)
+        row = QHBoxLayout()
+        row.addWidget(self.lst, 1)
+        col = QVBoxLayout()
+        up, dn = QPushButton("▲"), QPushButton("▼")
+        up.clicked.connect(lambda: self.move(-1))
+        dn.clicked.connect(lambda: self.move(1))
+        col.addWidget(up)
+        col.addWidget(dn)
+        col.addStretch(1)
+        row.addLayout(col)
+        lay.addLayout(row, 1)
+        nl = QHBoxLayout()
+        nl.addWidget(QLabel("Nazwa nowego pliku:"))
+        self.name = QLineEdit(os.path.splitext(os.path.basename(self.jobs[0].path))[0] + "_polaczony")
+        nl.addWidget(self.name, 1)
+        lay.addLayout(nl)
+        h = QLabel("Filmy z różnych urządzeń zostaną wyrównane do rozmiaru i klatek pierwszego filmu. "
+                   "Przycięcia poszczególnych filmów są zachowane. Wybierz „Bez kodowania”, żeby połączyć "
+                   "w kilka sekund bez utraty jakości – działa tylko dla filmów z tego samego urządzenia.")
+        h.setWordWrap(True)
+        h.setStyleSheet("color:#9aa4ae;")
+        lay.addWidget(h)
+        b = QHBoxLayout()
+        ok, no = QPushButton("Połącz"), QPushButton("Anuluj")
+        ok.setStyleSheet("font-weight:bold;")
+        ok.clicked.connect(self.accept)
+        no.clicked.connect(self.reject)
+        b.addStretch(1)
+        b.addWidget(ok)
+        b.addWidget(no)
+        lay.addLayout(b)
+
+    def move(self, d):
+        r = self.lst.currentRow()
+        if r < 0 or not (0 <= r + d < self.lst.count()):
+            return
+        it = self.lst.takeItem(r)
+        self.lst.insertItem(r + d, it)
+        self.lst.setCurrentRow(r + d)
+
+    def ordered(self):
+        return [self.lst.item(i).data(Qt.UserRole) for i in range(self.lst.count())]
 
 
 # ---------------------------------------------------------------- okno główne
@@ -1262,10 +1823,18 @@ class MainWindow(QMainWindow):
         b_clr.clicked.connect(self.remove_done)
         self.b_prev = QPushButton("👁 Podgląd twarzy")
         self.b_prev.clicked.connect(self.preview)
+        b_trim = QPushButton("✂ Przytnij")
+        b_trim.clicked.connect(self.trim)
+        b_merge = QPushButton("🔗 Połącz zaznaczone")
+        b_merge.setToolTip("Zaznacz kilka filmów (Ctrl + klik) i połącz je w jeden")
+        b_merge.clicked.connect(self.merge)
         bar.addWidget(b_add)
         bar.addWidget(b_rem)
         bar.addWidget(b_clr)
+        bar.addSpacing(12)
         bar.addWidget(self.b_prev)
+        bar.addWidget(b_trim)
+        bar.addWidget(b_merge)
         bar.addStretch(1)
         more = QToolButton()
         more.setText("Więcej ▾")
@@ -1307,7 +1876,8 @@ class MainWindow(QMainWindow):
         self.table.cellClicked.connect(self.cell_clicked)
         self.table.cellDoubleClicked.connect(self.open_result)
         self.empty = QLabel("Przeciągnij tu filmy albo kliknij „＋ Dodaj filmy”.\n\n"
-                            "Każdy film może mieć swój profil i własne ustawienia rozmywania twarzy.",
+                            "Każdy film może mieć swój profil i własne ustawienia rozmywania twarzy.\n"
+                            "Filmy można przycinać (✂) i łączyć w jeden (🔗).",
                             alignment=Qt.AlignCenter)
         self.empty.setStyleSheet("color:#7d8791;font-size:15px;")
         ll.addWidget(self.table, 1)
@@ -1515,7 +2085,7 @@ class MainWindow(QMainWindow):
         if rows:
             j = self.jobs[rows[0]]
             prof, name, blur = j.prof, j.prof_name, j.blur
-            self.sel_label.setText(f"Ustawienia dla: {os.path.basename(j.path)}" if len(rows) == 1 else
+            self.sel_label.setText(f"Ustawienia dla: {j.title()}" if len(rows) == 1 else
                                    f"Ustawienia dla {len(rows)} zaznaczonych filmów")
         else:
             name = self.cfg.get("last_profile")
@@ -1574,7 +2144,7 @@ class MainWindow(QMainWindow):
                 j.prof = dict(prof) if name != "Z oryginalnego pliku" else profile_from_file(j.info)
                 j.prof_name = name
             if blur is not None:
-                j.blur = dict(blur)
+                j.blur = dict(blur, manual=j.blur.get("manual", []))
             r = self.jobs.index(j)
             self.update_row(r)
 
@@ -1749,7 +2319,7 @@ class MainWindow(QMainWindow):
 
     def update_row(self, r):
         j = self.jobs[r]
-        vals = [os.path.basename(j.path), describe(j.info), j.prof_name,
+        vals = [j.title(), j.details(), j.prof_name,
                 "✔" if j.blur.get("enabled") and j.prof["codec"] != "copy" else "–", j.status]
         for c, v in enumerate(vals):
             it = self.table.item(r, c)
@@ -1758,7 +2328,7 @@ class MainWindow(QMainWindow):
                 self.table.setItem(r, c, it)
             it.setText(v)
             if c == 0:
-                it.setToolTip(j.path)
+                it.setToolTip("\n".join(p for p, *_ in j.parts) if j.parts else j.path)
             if c == 3:
                 it.setTextAlignment(Qt.AlignCenter)
                 it.setToolTip("Kliknij, żeby włączyć lub wyłączyć rozmywanie twarzy dla tego filmu")
@@ -1825,6 +2395,59 @@ class MainWindow(QMainWindow):
             return
         QApplication.restoreOverrideCursor()
         PreviewDialog(self, j, self.holder).exec()
+        self.update_row(self.jobs.index(j))
+        self.show_settings()
+
+    # ---------- przycinanie i łączenie
+    def trim(self):
+        rows = self.sel_rows()
+        if len(rows) != 1:
+            QMessageBox.information(self, APP_NAME, "Zaznacz na liście jeden film do przycięcia.")
+            return
+        j = self.jobs[rows[0]]
+        if j.parts:
+            QMessageBox.information(self, APP_NAME, "Połączonego filmu nie da się przyciąć. Przytnij filmy "
+                                    "przed połączeniem albo usuń połączony i połącz je jeszcze raz.")
+            return
+        if j.state == "pracuje":
+            return
+        d = TrimDialog(self, j)
+        if d.exec() == QDialog.Accepted:
+            j.start = d.a if d.a > 0.05 else 0.0
+            j.end = d.b if d.b < j.info["duration"] - 0.05 else 0.0
+            if j.state != "czeka":
+                j.state, j.status = "czeka", "Czeka"
+            self.update_row(rows[0])
+
+    def merge(self):
+        rows = self.sel_rows()
+        if len(rows) < 2:
+            QMessageBox.information(self, APP_NAME, "Zaznacz na liście co najmniej dwa filmy "
+                                    "(przytrzymaj Ctrl i klikaj), a potem kliknij „Połącz zaznaczone”.")
+            return
+        jobs = [self.jobs[r] for r in rows]
+        if any(j.state == "pracuje" for j in jobs):
+            return
+        d = MergeDialog(self, jobs)
+        if d.exec() != QDialog.Accepted:
+            return
+        order = d.ordered()
+        parts = []
+        for j in order:
+            parts += j.parts if j.parts else [(j.path, j.info, j.start, j.end)]
+        first = order[0]
+        m = Job(parts[0][0], parts[0][1], first.prof_name, first.prof, first.blur)
+        m.parts = parts
+        m.merge_name = re.sub(r'[\\/:*?"<>|]', "_", d.name.text().strip()) or "polaczony"
+        for r in reversed(rows):
+            del self.jobs[r]
+            self.table.removeRow(r)
+        self.jobs.append(m)
+        self.table.insertRow(self.table.rowCount())
+        self.update_row(len(self.jobs) - 1)
+        self.table.clearSelection()
+        self.table.selectRow(len(self.jobs) - 1)
+        self.statusBar().showMessage(f"Połączono {len(parts)} filmy w jeden: {m.merge_name}", 6000)
 
     # ---------- praca
     def start(self):
