@@ -1090,11 +1090,12 @@ def convert(info, prof, out_path, blur=None, progress=lambda ph, f: None, cancel
             raise RuntimeError("ffmpeg zgłosił błąd:\n" + "\n".join(msg))
         progress("kodowanie", 1.0)
         os.replace(tmp, out_path)
-        try:
-            st = os.stat((info.get("sources") or [{"path": info["path"]}])[0]["path"])
-            os.utime(out_path, (st.st_atime, st.st_mtime))     # zachowaj datę nagrania pliku
-        except Exception:
-            pass
+        if prof.get("_keep_date"):
+            try:
+                st = os.stat((info.get("sources") or [{"path": info["path"]}])[0]["path"])
+                os.utime(out_path, (st.st_atime, st.st_mtime))     # data pliku jak w oryginale
+            except Exception:
+                pass
         return out_path
     finally:
         for p in procs:
@@ -1122,7 +1123,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QSplitter, QV
                                QPlainTextEdit, QToolButton)
 
 APP_NAME = "Konwerter filmów"
-VERSION = "1.3"
+VERSION = "1.4"
 GITHUB_REPO = "bari12pl/KonwerterFilmow"
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "KonwerterFilmow")
 CFG_FILE = os.path.join(CFG_DIR, "ustawienia.json")
@@ -1349,7 +1350,8 @@ class Worker(QThread):
                     if job.blur.get("enabled") and job.prof["codec"] != "copy":
                         self.job_progress.emit(row, "analiza", 0.0, "Wczytywanie wykrywacza twarzy…")
                         det = self.holder.get()
-                    convert(job.work(), job.prof, out, job.blur, prog, self.cancel, det, self.log.emit)
+                    convert(job.work(), dict(job.prof, _keep_date=self.out_cfg.get("keep_date", False)), out, job.blur, prog,
+                            self.cancel, det, self.log.emit)
                     job.out = out
                     self.job_done.emit(row, True, out)
                 except Cancelled:
@@ -2004,11 +2006,17 @@ class MainWindow(QMainWindow):
         ol.addWidget(self.out_folder, 1, 0)
         ol.addWidget(self.folder_edit, 1, 1)
         ol.addWidget(b_f, 1, 2)
+        self.keep_date = QCheckBox("Data pliku jak w oryginale (zamiast dzisiejszej)")
+        self.keep_date.setChecked(bool(o.get("keep_date", False)))
+        self.keep_date.setToolTip("Data nagrania i tak zostaje zapisana w środku filmu – Zdjęcia Google pokażą go "
+                                  "we właściwym dniu. Stara data pliku może przeszkadzać w usuwaniu na telefonie.")
+        self.keep_date.toggled.connect(self.out_changed)
+        ol.addWidget(self.keep_date, 2, 0, 1, 3)
         lab = QLabel("Oryginały nigdy nie są zmieniane. Nowy plik dostaje dopisek „_nowy” albo "
-                     "„_bez_twarzy” i tę samą datę co oryginał.")
+                     "„_bez_twarzy”. Data nagrania zostaje zapisana w środku filmu.")
         lab.setWordWrap(True)
         lab.setStyleSheet("color:#9aa4ae;")
-        ol.addWidget(lab, 2, 0, 1, 3)
+        ol.addWidget(lab, 3, 0, 1, 3)
         pl.addWidget(go)
         pl.addStretch(1)
         sc.setWidget(panel)
@@ -2374,6 +2382,7 @@ class MainWindow(QMainWindow):
     def out_changed(self, *_):
         self.cfg["out"]["mode"] = "obok" if self.out_next.isChecked() else "folder"
         self.cfg["out"]["folder"] = self.folder_edit.text()
+        self.cfg["out"]["keep_date"] = self.keep_date.isChecked()
         save_cfg(self.cfg)
 
     # ---------- podgląd
