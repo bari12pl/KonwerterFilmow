@@ -1,0 +1,1894 @@
+# -*- coding: utf-8 -*-
+"""Konwerter filmów – konwersja z profilami jakości i automatyczne rozmywanie twarzy."""
+import os, re, sys, json, math, time, shutil, subprocess, threading
+import numpy as np
+try:
+    import cv2
+except Exception:
+    cv2 = None
+
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
+def res_path(name):
+    """Plik dołączony do programu (ffmpeg.exe, model twarzy) – obok programu albo w _internal."""
+    for base in (getattr(sys, "_MEIPASS", None), os.path.dirname(os.path.abspath(sys.argv[0])),
+                 os.path.dirname(os.path.abspath(__file__))):
+        if base:
+            p = os.path.join(base, name)
+            if os.path.exists(p):
+                return p
+    return None
+
+
+def tool(name):
+    exe = name + (".exe" if os.name == "nt" else "")
+    return res_path(exe) or shutil.which(name) or exe
+
+
+def run_quiet(args, **kw):
+    return subprocess.run(args, capture_output=True, creationflags=NO_WINDOW, **kw)
+
+
+# ---------------------------------------------------------------- informacje o pliku
+def _fps(s):
+    try:
+        a, b = s.split("/")
+        a, b = float(a), float(b)
+        return a / b if b else 0.0
+    except Exception:
+        return 0.0
+
+
+def probe(path):
+    r = run_quiet([tool("ffprobe"), "-v", "error", "-print_format", "json", "-show_format",
+                   "-show_streams", path])
+    data = json.loads(r.stdout.decode("utf-8", "replace") or "{}")
+    v = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"
+              and not s.get("disposition", {}).get("attached_pic")), None)
+    a = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
+    if not v:
+        raise RuntimeError("W pliku nie ma obrazu wideo.")
+    w, h = int(v.get("width", 0)), int(v.get("height", 0))
+    rot = 0
+    for sd in v.get("side_data_list", []) or []:
+        if "rotation" in sd:
+            rot = int(sd["rotation"])
+    if not rot:
+        try:
+            rot = int(v.get("tags", {}).get("rotate", 0))
+        except Exception:
+            rot = 0
+    if abs(rot) % 180 == 90:
+        w, h = h, w
+    fps = _fps(v.get("avg_frame_rate", "0/0")) or _fps(v.get("r_frame_rate", "0/0")) or 25.0
+    rfps = _fps(v.get("r_frame_rate", "0/0"))
+    if rfps and abs(rfps - fps) / fps < 0.02:
+        fps = rfps
+    dur = float(data.get("format", {}).get("duration") or v.get("duration") or 0)
+    pix = v.get("pix_fmt", "")
+    depth = 10 if ("10" in pix or "12" in pix) else 8
+    return {
+        "path": path, "width": w, "height": h, "fps": round(fps, 3), "duration": dur,
+        "frames": int(round(dur * fps)), "vcodec": v.get("codec_name", "?"), "pix_fmt": pix,
+        "depth": depth, "bitrate": int(data.get("format", {}).get("bit_rate") or 0),
+        "acodec": a.get("codec_name") if a else None,
+        "abitrate": int(a.get("bit_rate") or 0) if a else 0,
+        "color": {k: v.get(k) for k in ("color_primaries", "color_transfer", "color_space", "color_range")
+                  if v.get(k) and v.get(k) != "unknown"},
+        "vfr": bool(rfps and abs(rfps - fps) / max(fps, 1) > 0.02),
+        "size": os.path.getsize(path),
+    }
+
+
+def describe(info):
+    d = info["duration"]
+    t = f"{int(d // 3600)}:{int(d % 3600 // 60):02d}:{int(d % 60):02d}" if d >= 3600 else f"{int(d // 60)}:{int(d % 60):02d}"
+    fps = info["fps"]
+    fps_s = f"{fps:.2f}".rstrip("0").rstrip(".")
+    return (f"{info['width']}×{info['height']}  {fps_s} kl/s  {info['vcodec'].upper()} "
+            f"{info['depth']} bit  {t}  {info['size'] / 1e9:.2f} GB")
+
+
+# ---------------------------------------------------------------- profile
+CODECS = {"h264": "H.264 (wszędzie się odtworzy)", "h265": "H.265 / HEVC (mniejszy plik)",
+          "copy": "Bez kodowania (tylko zmiana pojemnika/dźwięku)"}
+ENCODERS = {"cpu": "Procesor (najlepsza jakość)", "amd": "Karta AMD (dużo szybciej)"}
+RESOLUTIONS = {"orig": "Jak w oryginale", "3840": "4K (3840)", "2560": "2,5K (2560)",
+               "1920": "Full HD (1920)", "1280": "HD (1280)", "854": "Mały (854)"}
+FPS_OPTS = {"orig": "Jak w oryginale", "24": "24", "25": "25", "30": "30", "50": "50", "60": "60"}
+DEPTHS = {"orig": "Jak w oryginale", "8": "8 bit (najlepsza zgodność)", "10": "10 bit (płynne przejścia kolorów)"}
+CROPS = {"orig": "Bez przycinania", "16:9": "Przytnij do 16:9", "9:16": "Przytnij do 9:16 (pion)",
+         "1:1": "Przytnij do kwadratu"}
+AUDIO = {"orig": "Jak w oryginale", "aac320": "AAC 320 kb/s", "aac192": "AAC 192 kb/s",
+         "aac128": "AAC 128 kb/s", "none": "Bez dźwięku"}
+CONTAINERS = {"mp4": "MP4", "mov": "MOV", "mkv": "MKV"}
+SPEEDS = {"veryfast": "Bardzo szybko", "fast": "Szybko (polecane)", "medium": "Średnio",
+          "slow": "Wolno – najmniejszy plik"}
+
+PROFILE_KEYS = ("codec", "encoder", "quality", "speed", "resolution", "fps", "depth", "crop",
+                "audio", "container")
+
+BUILTIN_PROFILES = {
+    "Jak oryginał – najwyższa jakość": dict(codec="h265", encoder="cpu", quality=16, speed="fast",
+                                             resolution="orig", fps="orig", depth="orig", crop="orig",
+                                             audio="orig", container="mov"),
+    "4K H.265 – archiwum": dict(codec="h265", encoder="cpu", quality=20, speed="fast", resolution="3840",
+                                fps="orig", depth="10", crop="orig", audio="aac320", container="mp4"),
+    "4K H.264 – YouTube": dict(codec="h264", encoder="cpu", quality=18, speed="fast", resolution="3840",
+                               fps="orig", depth="8", crop="16:9", audio="aac320", container="mp4"),
+    "Full HD – Facebook": dict(codec="h264", encoder="cpu", quality=20, speed="fast", resolution="1920",
+                               fps="orig", depth="8", crop="orig", audio="aac192", container="mp4"),
+    "Mały plik – telefon / WhatsApp": dict(codec="h264", encoder="cpu", quality=26, speed="fast",
+                                           resolution="1280", fps="30", depth="8", crop="orig",
+                                           audio="aac128", container="mp4"),
+    "Szybko – karta AMD (H.265)": dict(codec="h265", encoder="amd", quality=22, speed="fast",
+                                       resolution="orig", fps="orig", depth="10", crop="orig",
+                                       audio="aac320", container="mp4"),
+}
+
+BLUR_DEFAULTS = dict(enabled=False, effect="blur", strength=2, accuracy=1, sensitivity=50, margin=35)
+EFFECTS = {"blur": "Rozmycie", "mosaic": "Mozaika (piksele)", "black": "Czarna plama"}
+STRENGTHS = ["Słabe", "Średnie", "Mocne", "Bardzo mocne"]
+ACCURACY = ["Szybkie", "Dokładne (polecane)", "Maksymalne – małe, dalekie twarze"]
+
+
+def profile_from_file(info):
+    """Profil zgodny z oryginałem: ta sama rozdzielczość, kl/s, głębia, kodek i podobna jakość."""
+    codec = "h264" if info["vcodec"] == "h264" else "h265"
+    q = 16
+    if info["bitrate"] and info["width"]:
+        bpp = info["bitrate"] / max(1, info["width"] * info["height"] * info["fps"])
+        q = 14 if bpp > 0.25 else 16 if bpp > 0.12 else 18 if bpp > 0.06 else 21
+    return dict(codec=codec, encoder="cpu", quality=q, speed="fast", resolution="orig", fps="orig",
+                depth="orig", crop="orig", audio="orig",
+                container="mov" if info["acodec"] and info["acodec"].startswith("pcm") else "mp4")
+
+
+def quality_label(q):
+    q = int(q)
+    if q <= 14:
+        t = "prawie bez strat, duży plik"
+    elif q <= 18:
+        t = "bardzo wysoka"
+    elif q <= 22:
+        t = "wysoka"
+    elif q <= 26:
+        t = "dobra, mały plik"
+    elif q <= 30:
+        t = "średnia"
+    else:
+        t = "niska, bardzo mały plik"
+    return f"{q} – {t}"
+
+
+# ---------------------------------------------------------------- geometria wyjścia
+def _even(x):
+    return max(2, int(round(x / 2.0)) * 2)
+
+
+def plan_geometry(info, prof):
+    """Zwraca (filtr przycięcia lub '', szer., wys.) po przycięciu i skalowaniu."""
+    w, h = info["width"], info["height"]
+    crop = ""
+    cr = prof.get("crop", "orig")
+    if cr != "orig":
+        a, b = {"16:9": (16, 9), "9:16": (9, 16), "1:1": (1, 1)}[cr]
+        if w * b > h * a:      # za szeroki -> tniemy boki
+            cw, ch = _even(h * a / b), h
+        else:
+            cw, ch = w, _even(w * b / a)
+        if (cw, ch) != (w, h):
+            crop = f"crop={cw}:{ch}"
+            w, h = cw, ch
+    r = prof.get("resolution", "orig")
+    if r != "orig":
+        long_side = int(r)
+        if max(w, h) > long_side:
+            s = long_side / max(w, h)
+            w, h = _even(w * s), _even(h * s)
+    return crop, _even(w), _even(h)
+
+
+def out_fps(info, prof):
+    f = prof.get("fps", "orig")
+    return info["fps"] if f == "orig" else float(f)
+
+
+def out_depth(info, prof):
+    if prof.get("codec") == "h264":
+        return 8
+    d = prof.get("depth", "orig")
+    return info["depth"] if d == "orig" else int(d)
+
+
+# ---------------------------------------------------------------- wykrywanie twarzy (SCRFD)
+class FaceDetector:
+    """SCRFD-10G (InsightFace) – bardzo dokładny wykrywacz twarzy, także małych i z profilu."""
+
+    def __init__(self, model_path=None, use_gpu=True):
+        import onnxruntime as ort
+        model_path = model_path or res_path("twarze.onnx") or res_path("det_10g.onnx")
+        if not model_path:
+            raise RuntimeError("Brak pliku modelu twarzy (twarze.onnx).")
+        avail = ort.get_available_providers()
+        prov = []
+        if use_gpu:
+            for p in ("DmlExecutionProvider", "CUDAExecutionProvider"):
+                if p in avail:
+                    prov.append(p)
+        prov.append("CPUExecutionProvider")
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        try:
+            self.sess = ort.InferenceSession(model_path, so, providers=prov)
+        except Exception:
+            self.sess = ort.InferenceSession(model_path, so, providers=["CPUExecutionProvider"])
+        used = self.sess.get_providers()
+        self.device = "karta graficzna" if used and used[0] != "CPUExecutionProvider" else "procesor"
+        self.inp = self.sess.get_inputs()[0].name
+        self.strides = (8, 16, 32)
+        self._centers = {}
+
+    def _anchor(self, h, w, stride):
+        key = (h, w, stride)
+        if key not in self._centers:
+            yy, xx = np.mgrid[:h, :w]
+            c = (np.stack([xx, yy], axis=-1).astype(np.float32) * stride).reshape(-1, 2)
+            self._centers[key] = np.repeat(c, 2, axis=0)
+        return self._centers[key]
+
+    def detect(self, rgb, thresh=0.4):
+        """rgb: obraz HxWx3 (wymiary podzielne przez 32). Zwraca tablicę Nx5: x1,y1,x2,y2,wynik."""
+        H, W = rgb.shape[:2]
+        blob = (rgb.astype(np.float32) - 127.5) / 128.0
+        blob = blob.transpose(2, 0, 1)[None]
+        outs = self.sess.run(None, {self.inp: blob})
+        boxes, scores = [], []
+        for i, s in enumerate(self.strides):
+            sc = outs[i].reshape(-1)
+            bb = outs[i + 3].reshape(-1, 4) * s
+            ctr = self._anchor(H // s, W // s, s)
+            keep = np.where(sc >= thresh)[0]
+            if keep.size == 0:
+                continue
+            c, d = ctr[keep], bb[keep]
+            boxes.append(np.stack([c[:, 0] - d[:, 0], c[:, 1] - d[:, 1],
+                                   c[:, 0] + d[:, 2], c[:, 1] + d[:, 3]], axis=1))
+            scores.append(sc[keep])
+        if not boxes:
+            return np.zeros((0, 5), np.float32)
+        b = np.concatenate(boxes)
+        s = np.concatenate(scores)
+        return nms(np.hstack([b, s[:, None]]), 0.4)
+
+
+def nms(dets, thr):
+    if len(dets) == 0:
+        return dets
+    x1, y1, x2, y2, s = dets.T
+    area = (x2 - x1) * (y2 - y1)
+    order = s.argsort()[::-1]
+    keep = []
+    while order.size:
+        i = order[0]
+        keep.append(i)
+        xx1 = np.maximum(x1[i], x1[order[1:]])
+        yy1 = np.maximum(y1[i], y1[order[1:]])
+        xx2 = np.minimum(x2[i], x2[order[1:]])
+        yy2 = np.minimum(y2[i], y2[order[1:]])
+        inter = np.maximum(0, xx2 - xx1) * np.maximum(0, yy2 - yy1)
+        iou = inter / (area[i] + area[order[1:]] - inter + 1e-6)
+        order = order[1:][iou <= thr]
+    return dets[keep]
+
+
+def _r32(x):
+    return max(32, int(round(x / 32.0)) * 32)
+
+
+def detection_size(w, h, accuracy):
+    """Rozmiar obrazu podawanego do wykrywania (dłuższy bok)."""
+    long_side = (1280, 1920, 1920)[accuracy]
+    s = min(1.0, long_side / max(w, h)) if accuracy < 2 else min(2.0, 3840 / max(w, h))
+    return _r32(w * s), _r32(h * s)
+
+
+def detect_frame(det, rgb, accuracy, thresh):
+    """Wykrywa twarze na klatce; w trybie maksymalnym dodatkowo na 4 nakładających się kafelkach."""
+    H, W = rgb.shape[:2]
+    if accuracy < 2:
+        return det.detect(rgb, thresh)
+    # całość w połowie rozdzielczości + 2×2 kafelki w pełnej
+    half = cv2.resize(rgb, (_r32(W / 2), _r32(H / 2)), interpolation=cv2.INTER_AREA)
+    sx, sy = W / half.shape[1], H / half.shape[0]
+    d0 = det.detect(half, thresh)
+    d0[:, [0, 2]] *= sx
+    d0[:, [1, 3]] *= sy
+    out = [d0]
+    tw, th = _r32(W * 0.56), _r32(H * 0.56)
+    for x0 in (0, W - tw):
+        for y0 in (0, H - th):
+            tile = np.ascontiguousarray(rgb[y0:y0 + th, x0:x0 + tw])
+            if tile.shape[0] != th or tile.shape[1] != tw:
+                tile = cv2.copyMakeBorder(tile, 0, th - tile.shape[0], 0, tw - tile.shape[1], cv2.BORDER_CONSTANT)
+            d = det.detect(tile, thresh)
+            d[:, [0, 2]] += x0
+            d[:, [1, 3]] += y0
+            out.append(d)
+    return nms(np.concatenate(out), 0.4)
+
+
+# ---------------------------------------------------------------- śledzenie twarzy między klatkami
+def _iou(a, b):
+    xx1, yy1 = max(a[0], b[0]), max(a[1], b[1])
+    xx2, yy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, xx2 - xx1) * max(0.0, yy2 - yy1)
+    u = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / u if u > 0 else 0.0
+
+
+def build_tracks(dets, fps, thresh):
+    """dets: lista (na każdą klatkę) tablic Nx5 we współrzędnych 0..1.
+    Łączy wykrycia w ścieżki, uzupełnia przerwy, wydłuża początek i koniec, wygładza ruch.
+    Zwraca listę (na każdą klatkę) list (cx, cy, w, h) w 0..1."""
+    n = len(dets)
+    max_gap = max(3, int(fps * 1.0))
+    tracks, active = [], []
+    for t, D in enumerate(dets):
+        D = [d for d in D]
+        pairs = []
+        for ti, tr in enumerate(active):
+            last_t, lb = tr["t"][-1], tr["b"][-1]
+            if len(tr["t"]) >= 2:
+                pt, pb = tr["t"][-2], tr["b"][-2]
+                v = (np.array(lb) - np.array(pb)) / max(1, last_t - pt)
+                pred = np.array(lb) + v * min(t - last_t, 5)
+            else:
+                pred = np.array(lb)
+            pw, ph = pred[2] - pred[0], pred[3] - pred[1]
+            sz = math.sqrt(max(pw * ph, 1e-9))
+            pc = ((pred[0] + pred[2]) / 2, (pred[1] + pred[3]) / 2)
+            for di, d in enumerate(D):
+                iou = _iou(pred, d)
+                dc = ((d[0] + d[2]) / 2, (d[1] + d[3]) / 2)
+                dist = math.hypot(dc[0] - pc[0], dc[1] - pc[1]) / sz
+                dsz = math.sqrt(max((d[2] - d[0]) * (d[3] - d[1]), 1e-9))
+                ratio = min(dsz, sz) / max(dsz, sz)
+                sim = iou + 0.6 * max(0.0, 1.0 - dist / (1.0 + 0.15 * (t - last_t))) * ratio
+                if sim > 0.35:
+                    pairs.append((sim, ti, di))
+        pairs.sort(reverse=True)
+        used_t, used_d = set(), set()
+        for sim, ti, di in pairs:
+            if ti in used_t or di in used_d:
+                continue
+            used_t.add(ti)
+            used_d.add(di)
+            tr = active[ti]
+            tr["t"].append(t)
+            tr["b"].append(list(D[di][:4]))
+            tr["s"].append(float(D[di][4]))
+        for di, d in enumerate(D):
+            if di not in used_d:
+                tr = {"t": [t], "b": [list(d[:4])], "s": [float(d[4])]}
+                tracks.append(tr)
+                active.append(tr)
+        active = [tr for tr in active if t - tr["t"][-1] <= max_gap]
+
+    out = [[] for _ in range(n)]
+    pre, post = int(fps * 0.4) + 1, int(fps * 0.4) + 1
+    win = max(1, int(fps / 8)) | 1
+    for tr in tracks:
+        s = np.array(tr["s"])
+        if not (s.max() >= thresh + 0.15 or len(s) >= 3):
+            continue                      # pojedynczy słaby błysk – nie twarz
+        T = np.array(tr["t"])
+        B = np.array(tr["b"], dtype=np.float64)
+        cx, cy = (B[:, 0] + B[:, 2]) / 2, (B[:, 1] + B[:, 3]) / 2
+        bw, bh = B[:, 2] - B[:, 0], B[:, 3] - B[:, 1]
+        t0, t1 = max(0, T[0] - pre), min(n - 1, T[-1] + post)
+        full = np.arange(t0, t1 + 1)
+        icx, icy = np.interp(full, T, cx), np.interp(full, T, cy)
+        ibw, ibh = np.interp(full, T, bw), np.interp(full, T, bh)
+        # niepewność: im dalej od prawdziwego wykrycia, tym większe pole
+        dist = np.min(np.abs(full[:, None] - T[None, :]), axis=1)
+        grow = 1.0 + np.minimum(dist / max(1.0, fps), 1.0) * 0.5
+        if len(full) >= win and win > 1:
+            k = np.ones(win) / win
+            pad = win // 2
+            sm = lambda a: np.convolve(np.pad(a, pad, mode="edge"), k, mode="valid")
+            scx, scy, sbw, sbh = sm(icx), sm(icy), sm(ibw), sm(ibh)
+            # wygładzone pole musi nadal zakrywać prawdziwe położenie
+            sbw = np.maximum(sbw, ibw) + 2 * np.abs(scx - icx)
+            sbh = np.maximum(sbh, ibh) + 2 * np.abs(scy - icy)
+        else:
+            scx, scy, sbw, sbh = icx, icy, ibw, ibh
+        for i, t in enumerate(full):
+            out[t].append((scx[i], scy[i], sbw[i] * grow[i], sbh[i] * grow[i]))
+        # twarz wychodzi z kadru (albo do niego wchodzi) – prowadź pole dalej, aż całkiem zniknie
+        for end in (1, -1):
+            idx = slice(-6, None) if end == 1 else slice(None, 6)
+            tt, xx, yy = T[idx], cx[idx], cy[idx]
+            ww, hh = bw[idx].max() * 1.3, bh[idx].max() * 1.3
+            x, y = xx[-1 if end == 1 else 0], yy[-1 if end == 1 else 0]
+            near = min(x - ww / 2, y - hh / 2, 1 - (x + ww / 2), 1 - (y + hh / 2)) < 0.03
+            if not near or len(tt) < 2:
+                continue
+            span = max(1, tt[-1] - tt[0])
+            vx, vy = (xx[-1] - xx[0]) / span, (yy[-1] - yy[0]) / span
+            t = (t1 if end == 1 else t0) + end
+            for k in range(int(fps * 2)):
+                if not (0 <= t < n):
+                    break
+                x, y = x + vx * end, y + vy * end
+                if x + ww / 2 < 0 or x - ww / 2 > 1 or y + hh / 2 < 0 or y - hh / 2 > 1:
+                    break
+                out[t].append((x, y, ww * 1.15, hh * 1.15))
+                t += end
+    return out
+
+
+def draw_mask(faces, mw, mh, margin):
+    """Maska (0..255) z miękkimi krawędziami: elipsa na każdą twarz razem z włosami i brodą."""
+    m = np.zeros((mh, mw), np.uint8)
+    if not faces:
+        return m
+    k = 1.0 + margin / 100.0
+    for cx, cy, w, h in faces:
+        ax = max(2.0, w * mw * k * 0.5 * 1.08)
+        ay = max(2.0, h * mh * k * 0.5 * 1.18)
+        cxp, cyp = cx * mw, (cy - 0.04 * h) * mh
+        feather = max(1.0, 0.18 * min(ax, ay))
+        x0, x1 = int(max(0, cxp - ax - 3 * feather)), int(min(mw, cxp + ax + 3 * feather + 1))
+        y0, y1 = int(max(0, cyp - ay - 3 * feather)), int(min(mh, cyp + ay + 3 * feather + 1))
+        if x1 <= x0 or y1 <= y0:
+            continue
+        roi = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        cv2.ellipse(roi, (int(round((cxp - x0) * 4)), int(round((cyp - y0) * 4))),
+                    (int(round(ax * 4)), int(round(ay * 4))), 0, 0, 360, 255, -1, cv2.LINE_AA, 2)
+        roi = cv2.GaussianBlur(roi, (0, 0), feather)
+        roi = cv2.dilate(roi, None) if feather > 2 else roi
+        np.maximum(m[y0:y1, x0:x1], roi, out=m[y0:y1, x0:x1])
+    return m
+
+
+def mask_size(w, h):
+    s = min(1.0, 1280 / max(w, h))
+    return _even(w * s), _even(h * s)
+
+
+# ---------------------------------------------------------------- polecenia ffmpeg
+def pre_filters(info, prof, crop, W, H, fps, for_blur):
+    f = []
+    if crop:
+        f.append(crop)
+    if (W, H) != (info["width"], info["height"]) or crop:
+        f.append(f"scale={W}:{H}:flags=lanczos")
+    if for_blur or prof.get("fps", "orig") != "orig" or info.get("vfr"):
+        f.append(f"fps={fps:g}" if abs(fps - round(fps)) < 1e-3 else f"fps={fps:.6f}")
+    if for_blur:
+        f.append("setpts=PTS-STARTPTS")
+    return f
+
+
+def video_codec_args(prof, depth, info):
+    c, enc, q, sp = prof["codec"], prof.get("encoder", "cpu"), int(prof["quality"]), prof.get("speed", "fast")
+    a = []
+    if c == "copy":
+        return ["-c:v", "copy"]
+    if enc == "amd":
+        name = "hevc_amf" if c == "h265" else "h264_amf"
+        a += ["-c:v", name, "-quality", "quality" if sp in ("medium", "slow") else "balanced",
+              "-rc", "cqp", "-qp_i", str(q), "-qp_p", str(min(51, q + 2))]
+        if c == "h264":
+            a += ["-qp_b", str(min(51, q + 4))]
+        if c == "h265" and depth == 10:
+            a += ["-profile:v", "main10"]
+    elif c == "h265":
+        a += ["-c:v", "libx265", "-preset", sp, "-crf", str(q), "-x265-params", "log-level=error"]
+    else:
+        a += ["-c:v", "libx264", "-preset", sp, "-crf", str(q)]
+    if c == "h265" and prof.get("container") in ("mp4", "mov"):
+        a += ["-tag:v", "hvc1"]
+    col = info.get("color", {})
+    for key, opt in (("color_primaries", "-color_primaries"), ("color_transfer", "-color_trc"),
+                     ("color_space", "-colorspace"), ("color_range", "-color_range")):
+        if col.get(key):
+            a += [opt, col[key]]
+    return a
+
+
+def out_pix_fmt(prof, depth):
+    if prof.get("encoder") == "amd":
+        return "p010le" if depth == 10 else "nv12"
+    return "yuv420p10le" if depth == 10 else "yuv420p"
+
+
+def audio_args(prof, info):
+    a = prof.get("audio", "orig")
+    if not info.get("acodec") or a == "none":
+        return ["-an"]
+    if a == "orig":
+        ac, ct = info["acodec"], prof.get("container", "mp4")
+        ok = ct in ("mkv", "mov") or ac in ("aac", "mp3", "ac3", "eac3", "alac", "opus", "flac")
+        if ct == "mov" and ac in ("opus", "flac"):
+            ok = False
+        return ["-c:a", "copy"] if ok else ["-c:a", "aac", "-b:a", "320k"]
+    return ["-c:a", "aac", "-b:a", a[3:] + "k"]
+
+
+def container_args(prof):
+    c = prof.get("container", "mp4")
+    if c in ("mp4", "mov"):
+        return ["-movflags", "+faststart+use_metadata_tags"]
+    return []
+
+
+BLUR_L = (170, 110, 72, 46)      # im mniej, tym mocniej rozmyte
+MOSAIC_L = (110, 72, 48, 32)
+
+
+def blur_branch(effect, strength, W, H, pix):
+    """Filtr tworzący rozmytą (albo spikselowaną) wersję całego kadru."""
+    if effect == "black":
+        return "drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill"
+    L = (MOSAIC_L if effect == "mosaic" else BLUR_L)[strength]   # szerokość kadru po zmniejszeniu
+    sw = max(8, int(L))
+    sh = max(8, int(round(L * H / W)))
+    if effect == "mosaic":
+        return f"scale={sw}:{sh}:flags=area,scale={W}:{H}:flags=neighbor"
+    return f"scale={sw}:{sh}:flags=area,gblur=sigma=1.6:steps=2,scale={W}:{H}:flags=bicubic"
+
+
+def build_encode_cmd(info, prof, out_path, blur=None, mask_wh=None):
+    crop, W, H = plan_geometry(info, prof)
+    fps = out_fps(info, prof)
+    depth = out_depth(info, prof)
+    ff = [tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y"] + ([] if blur else ["-nostdin"]) + \
+         ["-i", info["path"]]
+    if prof["codec"] == "copy":
+        cmd = ff + ["-map", "0:v:0", "-map", "0:a?", "-c:v", "copy"] + audio_args(prof, info) + \
+              ["-map_metadata", "0"] + container_args(prof)
+        return cmd + ["-progress", "pipe:1", "-nostats", out_path], fps
+    pre = pre_filters(info, prof, crop, W, H, fps, bool(blur))
+    pix = out_pix_fmt(prof, depth)
+    if blur:
+        mw, mh = mask_wh
+        work = "yuv444p10le" if depth == 10 else "yuv444p"
+        gray = "gray10le" if depth == 10 else "gray"
+        ff += ["-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{mw}x{mh}", "-framerate", f"{fps:.6f}",
+               "-i", "pipe:0"]
+        chain = ",".join(pre + [f"format={work}", "split[a][b]"])
+        fc = (f"[0:v:0]{chain};"
+              f"[b]{blur_branch(blur['effect'], blur['strength'], W, H, work)}[bl];"
+              f"[1:v]scale={W}:{H}:flags=bicubic,format={gray},"
+              f"mergeplanes=map0s=0:map0p=0:map1s=0:map1p=0:map2s=0:map2p=0:format={work}[m];"
+              f"[a][bl][m]maskedmerge,format={pix}[v]")
+        cmd = ff + ["-filter_complex", fc, "-map", "[v]", "-map", "0:a?"]
+    else:
+        vf = ",".join(pre + [f"format={pix}"])
+        cmd = ff + ["-map", "0:v:0", "-map", "0:a?", "-vf", vf]
+    cmd += video_codec_args(prof, depth, info) + audio_args(prof, info)
+    cmd += ["-map_metadata", "0", "-map_chapters", "-1"] + container_args(prof)
+    cmd += ["-progress", "pipe:1", "-nostats", out_path]
+    return cmd, fps
+
+
+def build_analysis_cmd(info, prof, dw, dh):
+    crop, W, H = plan_geometry(info, prof)
+    fps = out_fps(info, prof)
+    pre = [x for x in pre_filters(info, prof, crop, W, H, fps, True) if not x.startswith("scale=")]
+    vf = ",".join(pre + [f"scale={dw}:{dh}:flags=area", "format=rgb24"])
+    return [tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin", "-i", info["path"],
+            "-map", "0:v:0", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+
+
+def grab_frame(info, prof, t, max_w=1280):
+    """Jedna klatka (RGB) z czasu t, po przycięciu – do podglądu."""
+    crop, W, H = plan_geometry(info, prof)
+    s = min(1.0, max_w / W)
+    w, h = _even(W * s), _even(H * s)
+    vf = ",".join(([crop] if crop else []) + [f"scale={w}:{h}:flags=area", "format=rgb24"])
+    r = run_quiet([tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-ss", f"{t:.3f}", "-i", info["path"],
+                   "-frames:v", "1", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+    if len(r.stdout) < w * h * 3:
+        return None
+    return np.frombuffer(r.stdout[:w * h * 3], np.uint8).reshape(h, w, 3).copy()
+
+
+def preview_effect(rgb, faces, blur):
+    """Przybliżony wygląd efektu na klatce podglądu."""
+    h, w = rgb.shape[:2]
+    m = draw_mask(faces, w, h, blur["margin"]).astype(np.float32)[..., None] / 255.0
+    if blur["effect"] == "black":
+        eff = np.zeros_like(rgb)
+    else:
+        L = (MOSAIC_L if blur["effect"] == "mosaic" else BLUR_L)[blur["strength"]]
+        sw, sh = max(8, L), max(8, int(round(L * h / w)))
+        small = cv2.resize(rgb, (sw, sh), interpolation=cv2.INTER_AREA)
+        if blur["effect"] == "mosaic":
+            eff = cv2.resize(small, (w, h), interpolation=cv2.INTER_NEAREST)
+        else:
+            small = cv2.GaussianBlur(small, (0, 0), 1.6 * 1.4)
+            eff = cv2.resize(small, (w, h), interpolation=cv2.INTER_CUBIC)
+    return (rgb * (1 - m) + eff * m).astype(np.uint8)
+
+
+# ---------------------------------------------------------------- jedno zadanie
+class Cancelled(Exception):
+    pass
+
+
+def _read_progress(proc, total_s, cb, phase):
+    for raw in proc.stdout:
+        line = raw.decode("ascii", "ignore").strip()
+        if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+            try:
+                us = int(line.split("=")[1])
+                if total_s > 0:
+                    cb(phase, min(1.0, us / 1e6 / total_s))
+            except ValueError:
+                pass
+
+
+def unique_path(p):
+    if not os.path.exists(p):
+        return p
+    base, ext = os.path.splitext(p)
+    i = 2
+    while os.path.exists(f"{base} ({i}){ext}"):
+        i += 1
+    return f"{base} ({i}){ext}"
+
+
+def convert(info, prof, out_path, blur=None, progress=lambda ph, f: None, cancel=threading.Event(),
+            detector=None, log=lambda s: None):
+    """Konwertuje plik. Przy rozmywaniu: 1) analiza i śledzenie twarzy, 2) kodowanie z maską."""
+    tmp = out_path + ".czesciowy" + os.path.splitext(out_path)[1]
+    procs = []
+
+    def check():
+        if cancel.is_set():
+            for p in procs:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+            raise Cancelled()
+
+    try:
+        blur = blur if blur and blur.get("enabled") and prof["codec"] != "copy" else None
+        tracks = None
+        if blur:
+            # ---- przebieg 1: wykrywanie twarzy na każdej klatce
+            crop, W, H = plan_geometry(info, prof)
+            fps = out_fps(info, prof)
+            dw, dh = detection_size(W, H, blur["accuracy"])
+            thresh = 0.62 - blur["sensitivity"] / 100 * 0.4         # czułość 0..100 -> próg 0.62..0.22
+            det = detector or FaceDetector()
+            log(f"Wykrywanie twarzy: {det.device}, obraz {dw}×{dh}")
+            cmd = build_analysis_cmd(info, prof, dw, dh)
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 creationflags=NO_WINDOW, bufsize=dw * dh * 3)
+            procs.append(p)
+            fsz = dw * dh * 3
+            expected = max(1, int(info["duration"] * fps))
+            dets = []
+            while True:
+                check()
+                buf = p.stdout.read(fsz)
+                if not buf or len(buf) < fsz:
+                    break
+                fr = np.frombuffer(buf, np.uint8).reshape(dh, dw, 3)
+                d = detect_frame(det, fr, blur["accuracy"], thresh)
+                if len(d):
+                    d = d.copy()
+                    d[:, [0, 2]] /= dw
+                    d[:, [1, 3]] /= dh
+                dets.append(d)
+                if len(dets) % 5 == 0:
+                    progress("analiza", min(1.0, len(dets) / expected))
+            p.wait()
+            if not dets:
+                err = p.stderr.read().decode("utf-8", "replace")[-600:]
+                raise RuntimeError("Nie udało się odczytać klatek filmu.\n" + err)
+            n_faces = sum(len(d) for d in dets)
+            log(f"Klatek: {len(dets)}, wykryć twarzy: {n_faces}")
+            tracks = build_tracks(dets, fps, thresh)
+            progress("analiza", 1.0)
+
+        # ---- przebieg 2: kodowanie
+        mw, mh = (0, 0)
+        if blur:
+            _, W, H = plan_geometry(info, prof)
+            mw, mh = mask_size(W, H)
+        cmd, fps = build_encode_cmd(info, prof, tmp, blur, (mw, mh))
+        log("ffmpeg " + " ".join(cmd[1:]))
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE if blur else subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+        procs.append(p)
+        err_lines = []
+        threading.Thread(target=lambda: err_lines.extend(p.stderr.readlines()), daemon=True).start()
+        if blur:
+            threading.Thread(target=lambda: [None for _ in p.stdout], daemon=True).start()
+            total = len(tracks)
+            try:
+                for i, faces in enumerate(tracks):
+                    check()
+                    p.stdin.write(draw_mask(faces, mw, mh, blur["margin"]).tobytes())
+                    if i % 5 == 0:
+                        progress("kodowanie", i / total)
+            except (BrokenPipeError, OSError):
+                pass
+            try:
+                p.stdin.close()
+            except Exception:
+                pass
+        else:
+            t = threading.Thread(target=_read_progress, args=(p, info["duration"], progress, "kodowanie"),
+                                 daemon=True)
+            t.start()
+        while p.poll() is None:
+            check()
+            time.sleep(0.2)
+        if p.returncode != 0:
+            check()
+            msg = b"".join(err_lines).decode("utf-8", "replace").strip().splitlines()[-6:]
+            raise RuntimeError("ffmpeg zgłosił błąd:\n" + "\n".join(msg))
+        progress("kodowanie", 1.0)
+        os.replace(tmp, out_path)
+        try:
+            st = os.stat(info["path"])
+            os.utime(out_path, (st.st_atime, st.st_mtime))     # zachowaj datę nagrania pliku
+        except Exception:
+            pass
+        return out_path
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+
+# ================================================================ OKNO PROGRAMU
+import datetime
+from PySide6.QtCore import Qt, QObject, Signal, QThread, QTimer, QSize, QPoint
+from PySide6.QtGui import QImage, QPixmap, QPainter, QColor, QIcon, QPen, QFont, QAction, QPolygon
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QSplitter, QVBoxLayout, QHBoxLayout,
+                               QGridLayout, QLabel, QComboBox, QCheckBox, QPushButton, QFileDialog,
+                               QDialog, QTableWidget, QTableWidgetItem, QHeaderView, QMessageBox,
+                               QInputDialog, QProgressBar, QMenu, QSlider, QGroupBox, QRadioButton,
+                               QLineEdit, QProgressDialog, QAbstractItemView, QScrollArea, QFrame,
+                               QPlainTextEdit, QToolButton)
+
+APP_NAME = "Konwerter filmów"
+VERSION = "1.0"
+GITHUB_REPO = "bari12pl/KonwerterFilmow"
+CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "KonwerterFilmow")
+CFG_FILE = os.path.join(CFG_DIR, "ustawienia.json")
+VID_EXT = {".mp4", ".mov", ".avi", ".mts", ".m2ts", ".m4v", ".3gp", ".mkv", ".wmv", ".mpg", ".mpeg",
+           ".webm", ".mxf"}
+
+
+def app_version():
+    f = res_path("wersja.txt")
+    if f:
+        try:
+            return open(f, encoding="utf-8").read().strip() or VERSION
+        except Exception:
+            pass
+    return VERSION
+
+
+def load_cfg():
+    try:
+        with open(CFG_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_cfg(cfg):
+    os.makedirs(CFG_DIR, exist_ok=True)
+    tmp = CFG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, CFG_FILE)
+
+
+def keep_awake(on):
+    """Nie pozwala Windowsowi uśpić komputera w trakcie konwersji (ekran może zgasnąć)."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0))
+    except Exception:
+        pass
+
+
+def fmt_time(s):
+    s = int(max(0, s))
+    if s >= 3600:
+        return f"{s // 3600} h {s % 3600 // 60:02d} min"
+    if s >= 60:
+        return f"{s // 60} min {s % 60:02d} s"
+    return f"{s} s"
+
+
+# ---------------------------------------------------------------- aktualizacje (jak w Przeglądarce zdjęć)
+def version_tuple(v):
+    try:
+        return tuple(int(x) for x in str(v).strip().lstrip("vV").split("."))
+    except Exception:
+        return ()
+
+
+class UpdateChecker(QObject):
+    found = Signal(dict)
+    none = Signal(str)
+
+    def check(self, manual=False):
+        def work():
+            import urllib.request
+            try:
+                req = urllib.request.Request(f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+                                             headers={"User-Agent": "KonwerterFilmow",
+                                                      "Accept": "application/vnd.github+json"})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    data = json.loads(r.read().decode("utf-8"))
+                remote = version_tuple(data.get("tag_name", ""))
+                local = version_tuple(app_version())
+                asset = next((a for a in data.get("assets", []) if a.get("name", "").endswith("Instalator.exe")), None)
+                if asset and local and remote > local:
+                    self.found.emit({"name": data.get("name", ""), "url": asset["browser_download_url"],
+                                     "size": asset.get("size", 0)})
+                elif manual:
+                    self.none.emit("Masz najnowszą wersję.")
+            except Exception as e:
+                if manual:
+                    msg = str(e)
+                    if "404" in msg:
+                        msg = ("Nie widać wydań na GitHubie. Repozytorium KonwerterFilmow musi być publiczne "
+                               "(Settings → Change visibility → Public).")
+                    self.none.emit("Nie udało się sprawdzić aktualizacji:\n" + msg)
+        threading.Thread(target=work, daemon=True).start()
+
+
+def download_and_install(parent, info):
+    import urllib.request, tempfile
+    dest = os.path.join(tempfile.gettempdir(), "Konwerter_Filmow_Instalator.exe")
+    dlg = QProgressDialog("Pobieranie nowej wersji…", "Anuluj", 0, 100, parent)
+    dlg.setWindowModality(Qt.WindowModal)
+    dlg.setMinimumDuration(0)
+    try:
+        req = urllib.request.Request(info["url"], headers={"User-Agent": "KonwerterFilmow"})
+        with urllib.request.urlopen(req, timeout=30) as r, open(dest, "wb") as f:
+            total = int(r.headers.get("Content-Length") or info.get("size") or 0)
+            got = 0
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
+                got += len(chunk)
+                if total:
+                    dlg.setValue(int(got * 100 / total))
+                QApplication.processEvents()
+                if dlg.wasCanceled():
+                    return
+    except Exception as e:
+        dlg.close()
+        QMessageBox.warning(parent, APP_NAME, f"Nie udało się pobrać aktualizacji:\n{e}")
+        return
+    dlg.close()
+    try:
+        subprocess.Popen([dest, "/SILENT", "/CLOSEAPPLICATIONS", "/NORESTART"], close_fds=True)
+    except Exception as e:
+        QMessageBox.warning(parent, APP_NAME, f"Nie udało się uruchomić instalatora:\n{e}")
+        return
+    QApplication.quit()
+
+
+# ---------------------------------------------------------------- zadania w kolejce
+class Job:
+    def __init__(self, path, info, prof_name, prof, blur):
+        self.path, self.info = path, info
+        self.prof_name, self.prof = prof_name, dict(prof)
+        self.blur = dict(blur)
+        self.state = "czeka"       # czeka / pracuje / gotowe / błąd / przerwane
+        self.status = "Czeka"
+        self.out = ""
+        self.error = ""
+
+
+class Worker(QThread):
+    job_progress = Signal(int, str, float, str)   # wiersz, faza, ułamek, tekst
+    job_done = Signal(int, bool, str)
+    log = Signal(str)
+
+    def __init__(self, jobs, rows, out_cfg, detector_holder):
+        super().__init__()
+        self.jobs, self.rows, self.out_cfg = jobs, rows, out_cfg
+        self.cancel = threading.Event()
+        self.holder = detector_holder
+
+    def out_path(self, job):
+        src = job.path
+        ext = "." + job.prof.get("container", "mp4")
+        name = os.path.splitext(os.path.basename(src))[0]
+        suffix = self.out_cfg.get("suffix", "_nowy")
+        if job.blur.get("enabled") and job.prof["codec"] != "copy":
+            suffix = self.out_cfg.get("suffix_blur", "_bez_twarzy")
+        folder = os.path.dirname(src) if self.out_cfg.get("mode", "obok") == "obok" else self.out_cfg.get("folder")
+        folder = folder or os.path.dirname(src)
+        os.makedirs(folder, exist_ok=True)
+        return unique_path(os.path.join(folder, name + suffix + ext))
+
+    def run(self):
+        keep_awake(True)
+        try:
+            for row in self.rows:
+                if self.cancel.is_set():
+                    break
+                job = self.jobs[row]
+                t0 = {"t": time.time(), "phase": None}
+
+                def prog(phase, f, row=row, t0=t0, job=job):
+                    if t0["phase"] != phase:
+                        t0["phase"], t0["t"] = phase, time.time()
+                    el = time.time() - t0["t"]
+                    name = "Szukanie twarzy" if phase == "analiza" else "Kodowanie"
+                    txt = f"{name} {f * 100:.0f}%"
+                    if 0.02 < f < 1 and el > 5:
+                        txt += f" – zostało ok. {fmt_time(el / f * (1 - f))}"
+                    if job.blur.get("enabled") and job.prof["codec"] != "copy":
+                        total = 0.5 * f if phase == "analiza" else 0.5 + 0.5 * f
+                    else:
+                        total = f
+                    self.job_progress.emit(row, phase, total, txt)
+
+                try:
+                    out = self.out_path(job)
+                    det = None
+                    if job.blur.get("enabled") and job.prof["codec"] != "copy":
+                        self.job_progress.emit(row, "analiza", 0.0, "Wczytywanie wykrywacza twarzy…")
+                        det = self.holder.get()
+                    convert(job.info, job.prof, out, job.blur, prog, self.cancel, det, self.log.emit)
+                    job.out = out
+                    self.job_done.emit(row, True, out)
+                except Cancelled:
+                    self.job_done.emit(row, False, "Przerwano")
+                    break
+                except Exception as e:
+                    self.job_done.emit(row, False, str(e))
+        finally:
+            keep_awake(False)
+
+
+class DetectorHolder:
+    def __init__(self):
+        self.det = None
+        self.lock = threading.Lock()
+
+    def get(self):
+        with self.lock:
+            if self.det is None:
+                self.det = FaceDetector()
+            return self.det
+
+
+# ---------------------------------------------------------------- podgląd rozmywania
+def to_pixmap(rgb):
+    h, w = rgb.shape[:2]
+    img = QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888).copy()
+    return QPixmap.fromImage(img)
+
+
+class PreviewDialog(QDialog):
+    def __init__(self, parent, job, holder):
+        super().__init__(parent)
+        self.job, self.holder = job, holder
+        self.setWindowTitle("Podgląd rozmywania – " + os.path.basename(job.path))
+        self.resize(1100, 760)
+        lay = QVBoxLayout(self)
+        self.pic = QLabel(alignment=Qt.AlignCenter)
+        self.pic.setMinimumSize(640, 360)
+        self.pic.setStyleSheet("background:#111;")
+        lay.addWidget(self.pic, 1)
+        row = QHBoxLayout()
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(0, max(1, int(job.info["duration"] * 10)))
+        self.slider.setValue(self.slider.maximum() // 3)
+        self.tlabel = QLabel()
+        self.boxes = QCheckBox("Pokaż ramki wykrytych twarzy")
+        self.boxes.setChecked(False)
+        row.addWidget(self.slider, 1)
+        row.addWidget(self.tlabel)
+        row.addWidget(self.boxes)
+        lay.addLayout(row)
+        self.info = QLabel("Przesuń suwak, żeby sprawdzić inne miejsce filmu. Podgląd pokazuje jedną klatkę; "
+                           "w gotowym filmie twarze są śledzone między klatkami.")
+        self.info.setWordWrap(True)
+        self.info.setStyleSheet("color:#9aa4ae;")
+        lay.addWidget(self.info)
+        self.timer = QTimer(self, singleShot=True, interval=250)
+        self.timer.timeout.connect(self.render)
+        self.slider.valueChanged.connect(lambda _: self.timer.start())
+        self.boxes.toggled.connect(lambda _: self.render())
+        QTimer.singleShot(100, self.render)
+
+    def render(self):
+        t = self.slider.value() / 10
+        self.tlabel.setText(f"{int(t // 60)}:{t % 60:04.1f}")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            j = self.job
+            crop, W, H = plan_geometry(j.info, j.prof)
+            dw, dh = detection_size(W, H, j.blur["accuracy"])
+            frame = grab_frame(j.info, j.prof, t, max_w=dw)
+            if frame is None:
+                self.pic.setText("Nie udało się odczytać klatki.")
+                return
+            det_in = cv2.resize(frame, (dw, dh), interpolation=cv2.INTER_AREA)
+            thresh = 0.62 - j.blur["sensitivity"] / 100 * 0.4
+            d = detect_frame(self.holder.get(), det_in, j.blur["accuracy"], thresh)
+            faces = [((x1 + x2) / 2 / dw, (y1 + y2) / 2 / dh, (x2 - x1) / dw, (y2 - y1) / dh)
+                     for x1, y1, x2, y2, s in d]
+            show = frame
+            if show.shape[1] > 1600:
+                s = 1600 / show.shape[1]
+                show = cv2.resize(show, (_even(show.shape[1] * s), _even(show.shape[0] * s)),
+                                  interpolation=cv2.INTER_AREA)
+            out = preview_effect(show, faces, j.blur) if j.blur.get("enabled", True) else show.copy()
+            if self.boxes.isChecked():
+                h, w = out.shape[:2]
+                for (cx, cy, fw, fh), dd in zip(faces, d):
+                    cv2.rectangle(out, (int((cx - fw / 2) * w), int((cy - fh / 2) * h)),
+                                  (int((cx + fw / 2) * w), int((cy + fh / 2) * h)), (80, 220, 120), 2)
+                    cv2.putText(out, f"{dd[4]:.2f}", (int((cx - fw / 2) * w), int((cy - fh / 2) * h) - 4),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (80, 220, 120), 1, cv2.LINE_AA)
+            pm = to_pixmap(np.ascontiguousarray(out))
+            self.pic.setPixmap(pm.scaled(self.pic.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            self.info.setText(f"Twarzy na tej klatce: {len(faces)}   •   wykrywanie: {self.holder.get().device}   •   "
+                              "Podgląd pokazuje jedną klatkę; w gotowym filmie twarze są śledzone między klatkami.")
+        except Exception as e:
+            self.pic.setText("Błąd podglądu:\n" + str(e))
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.timer.start()
+
+
+# ---------------------------------------------------------------- okno główne
+COLS = ["Plik", "Informacje", "Profil", "Twarze", "Stan"]
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.cfg = load_cfg()
+        self.cfg.setdefault("profiles", {})
+        self.cfg.setdefault("blur", dict(BLUR_DEFAULTS))
+        self.cfg.setdefault("out", {"mode": "obok", "folder": "", "suffix": "_nowy", "suffix_blur": "_bez_twarzy"})
+        self.cfg.setdefault("last_profile", "Jak oryginał – najwyższa jakość")
+        self.cfg.setdefault("auto_update", True)
+        self.jobs = []
+        self.worker = None
+        self.holder = DetectorHolder()
+        self.loading = False
+        self.updater = UpdateChecker()
+        self.updater.found.connect(self.update_found)
+        self.updater.none.connect(lambda m: QMessageBox.information(self, APP_NAME, m))
+        self.setWindowTitle(f"{APP_NAME}  {app_version()}")
+        self.setAcceptDrops(True)
+        self.resize(1380, 820)
+        self.build_ui()
+        g = self.cfg.get("geom")
+        if g:
+            from PySide6.QtCore import QByteArray
+            try:
+                self.restoreGeometry(QByteArray.fromBase64(g.encode("ascii")))
+            except Exception:
+                pass
+        self.fill_profiles()
+        self.show_settings()
+        QTimer.singleShot(4000, self.auto_check_update)
+        if not res_path("ffmpeg.exe") and not shutil.which("ffmpeg"):
+            QTimer.singleShot(500, lambda: QMessageBox.warning(self, APP_NAME, "Nie znaleziono programu ffmpeg."))
+
+    # ---------- budowa okna
+    def build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(8, 8, 8, 8)
+
+        bar = QHBoxLayout()
+        b_add = QPushButton("＋ Dodaj filmy")
+        b_add.setStyleSheet("font-weight:bold;padding:6px 14px;")
+        b_add.clicked.connect(self.add_dialog)
+        b_rem = QPushButton("Usuń z listy")
+        b_rem.clicked.connect(self.remove_selected)
+        b_clr = QPushButton("Usuń gotowe")
+        b_clr.clicked.connect(self.remove_done)
+        self.b_prev = QPushButton("👁 Podgląd twarzy")
+        self.b_prev.clicked.connect(self.preview)
+        bar.addWidget(b_add)
+        bar.addWidget(b_rem)
+        bar.addWidget(b_clr)
+        bar.addWidget(self.b_prev)
+        bar.addStretch(1)
+        more = QToolButton()
+        more.setText("Więcej ▾")
+        more.setPopupMode(QToolButton.InstantPopup)
+        m = QMenu(more)
+        m.addAction("Sprawdź aktualizacje…", lambda: self.updater.check(manual=True))
+        self.a_auto = m.addAction("Sprawdzaj aktualizacje przy starcie")
+        self.a_auto.setCheckable(True)
+        self.a_auto.setChecked(self.cfg.get("auto_update", True))
+        self.a_auto.toggled.connect(lambda v: (self.cfg.__setitem__("auto_update", v), save_cfg(self.cfg)))
+        m.addSeparator()
+        m.addAction("Pokaż dziennik", self.show_log)
+        m.addAction("O programie", self.about)
+        more.setMenu(m)
+        bar.addWidget(more)
+        root.addLayout(bar)
+
+        split = QSplitter(Qt.Horizontal)
+        self.split = split
+        # lista
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        self.table = QTableWidget(0, len(COLS))
+        self.table.setHorizontalHeaderLabels(COLS)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(4, QHeaderView.Stretch)
+        hh.setMinimumSectionSize(50)
+        self.table.setColumnWidth(0, 170)
+        self.table.setColumnWidth(1, 235)
+        self.table.setColumnWidth(2, 175)
+        self.table.setColumnWidth(3, 55)
+        self.table.setWordWrap(False)
+        self.table.itemSelectionChanged.connect(self.show_settings)
+        self.table.cellClicked.connect(self.cell_clicked)
+        self.table.cellDoubleClicked.connect(self.open_result)
+        self.empty = QLabel("Przeciągnij tu filmy albo kliknij „＋ Dodaj filmy”.\n\n"
+                            "Każdy film może mieć swój profil i własne ustawienia rozmywania twarzy.",
+                            alignment=Qt.AlignCenter)
+        self.empty.setStyleSheet("color:#7d8791;font-size:15px;")
+        ll.addWidget(self.table, 1)
+        ll.addWidget(self.empty)
+        split.addWidget(left)
+
+        # ustawienia
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.NoFrame)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        panel = QWidget()
+        pl = QVBoxLayout(panel)
+        pl.setContentsMargins(6, 0, 6, 0)
+        self.sel_label = QLabel()
+        self.sel_label.setStyleSheet("color:#9aa4ae;")
+        self.sel_label.setWordWrap(True)
+        pl.addWidget(self.sel_label)
+
+        gp = QGroupBox("Profil konwersji")
+        g = QGridLayout(gp)
+        self.prof_combo = QComboBox()
+        self.prof_combo.activated.connect(self.choose_profile)
+        g.addWidget(self.prof_combo, 0, 0, 1, 2)
+        pb = QHBoxLayout()
+        b_from = QPushButton("Z oryginalnego pliku")
+        b_from.setToolTip("Ustawia wszystko tak jak w oryginale: rozdzielczość, kl/s, głębię i podobną jakość")
+        b_from.clicked.connect(self.profile_from_files)
+        b_save = QPushButton("Zapisz jako profil…")
+        b_save.clicked.connect(self.save_profile)
+        b_del = QPushButton("Usuń profil")
+        b_del.clicked.connect(self.delete_profile)
+        for b in (b_from, b_save, b_del):
+            pb.addWidget(b)
+        g.addLayout(pb, 1, 0, 1, 2)
+        self.fields = {}
+        r = 2
+        for key, label, opts in (("codec", "Kodek", CODECS), ("encoder", "Kodowanie na", ENCODERS),
+                                 ("speed", "Szybkość", SPEEDS), ("resolution", "Rozdzielczość", RESOLUTIONS),
+                                 ("fps", "Klatki na sekundę", FPS_OPTS), ("depth", "Głębia kolorów", DEPTHS),
+                                 ("crop", "Kadr", CROPS), ("audio", "Dźwięk", AUDIO),
+                                 ("container", "Plik", CONTAINERS)):
+            cb = QComboBox()
+            for k, v in opts.items():
+                cb.addItem(v, k)
+            cb.currentIndexChanged.connect(lambda _, k=key: self.field_changed(k))
+            g.addWidget(QLabel(label), r, 0)
+            g.addWidget(cb, r, 1)
+            self.fields[key] = cb
+            r += 1
+            if key == "encoder":
+                self.q_slider = QSlider(Qt.Horizontal)
+                self.q_slider.setRange(0, 40)
+                self.q_slider.setInvertedAppearance(True)
+                self.q_label = QLabel()
+                self.q_slider.valueChanged.connect(lambda _: self.field_changed("quality"))
+                g.addWidget(QLabel("Jakość"), r, 0)
+                ql = QHBoxLayout()
+                ql.addWidget(self.q_slider, 1)
+                g.addLayout(ql, r, 1)
+                r += 1
+                g.addWidget(self.q_label, r, 1)
+                r += 1
+        g.setColumnStretch(1, 1)
+        pl.addWidget(gp)
+
+        gb = QGroupBox("Rozmywanie twarzy (w pełni automatyczne)")
+        gl = QGridLayout(gb)
+        self.blur_on = QCheckBox("Rozmyj wszystkie twarze w filmie")
+        self.blur_on.setStyleSheet("font-weight:bold;")
+        self.blur_on.toggled.connect(lambda _: self.blur_changed())
+        gl.addWidget(self.blur_on, 0, 0, 1, 2)
+        self.effect = QComboBox()
+        for k, v in EFFECTS.items():
+            self.effect.addItem(v, k)
+        self.strength = QComboBox()
+        self.strength.addItems(STRENGTHS)
+        self.accuracy = QComboBox()
+        self.accuracy.addItems(ACCURACY)
+        self.sens = QSlider(Qt.Horizontal)
+        self.sens.setRange(0, 100)
+        self.margin = QSlider(Qt.Horizontal)
+        self.margin.setRange(0, 100)
+        self.sens_l, self.margin_l = QLabel(), QLabel()
+        for w in (self.effect, self.strength, self.accuracy):
+            w.currentIndexChanged.connect(lambda _: self.blur_changed())
+        for w in (self.sens, self.margin):
+            w.valueChanged.connect(lambda _: self.blur_changed())
+        rows = [("Efekt", self.effect), ("Siła", self.strength), ("Wykrywanie", self.accuracy)]
+        for i, (lab, w) in enumerate(rows, start=1):
+            gl.addWidget(QLabel(lab), i, 0)
+            gl.addWidget(w, i, 1)
+        gl.addWidget(QLabel("Czułość"), 4, 0)
+        sl = QHBoxLayout()
+        sl.addWidget(self.sens, 1)
+        sl.addWidget(self.sens_l)
+        gl.addLayout(sl, 4, 1)
+        gl.addWidget(QLabel("Zapas wokół twarzy"), 5, 0)
+        ml = QHBoxLayout()
+        ml.addWidget(self.margin, 1)
+        ml.addWidget(self.margin_l)
+        gl.addLayout(ml, 5, 1)
+        hint = QLabel("Program sam znajduje twarze na każdej klatce i śledzi je, gdy się ruszają, "
+                      "odwracają albo na chwilę znikają. Nic nie trzeba zaznaczać.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#9aa4ae;")
+        gl.addWidget(hint, 6, 0, 1, 2)
+        gl.setColumnStretch(1, 1)
+        pl.addWidget(gb)
+
+        go = QGroupBox("Gdzie zapisać")
+        ol = QGridLayout(go)
+        self.out_next = QRadioButton("Obok oryginału")
+        self.out_folder = QRadioButton("W folderze:")
+        self.folder_edit = QLineEdit()
+        self.folder_edit.setReadOnly(True)
+        b_f = QPushButton("Wybierz…")
+        b_f.clicked.connect(self.pick_folder)
+        o = self.cfg["out"]
+        (self.out_next if o.get("mode") == "obok" else self.out_folder).setChecked(True)
+        self.folder_edit.setText(o.get("folder", ""))
+        self.out_next.toggled.connect(self.out_changed)
+        ol.addWidget(self.out_next, 0, 0, 1, 3)
+        ol.addWidget(self.out_folder, 1, 0)
+        ol.addWidget(self.folder_edit, 1, 1)
+        ol.addWidget(b_f, 1, 2)
+        lab = QLabel("Oryginały nigdy nie są zmieniane. Nowy plik dostaje dopisek „_nowy” albo "
+                     "„_bez_twarzy” i tę samą datę co oryginał.")
+        lab.setWordWrap(True)
+        lab.setStyleSheet("color:#9aa4ae;")
+        ol.addWidget(lab, 2, 0, 1, 3)
+        pl.addWidget(go)
+        pl.addStretch(1)
+        sc.setWidget(panel)
+        split.addWidget(sc)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 2)
+        split.setSizes([900, 480])
+        root.addWidget(split, 1)
+
+        bottom = QHBoxLayout()
+        self.total = QProgressBar()
+        self.total.setRange(0, 1000)
+        self.total.setFormat("")
+        self.total.setTextVisible(True)
+        self.shutdown = QCheckBox("Wyłącz komputer po zakończeniu")
+        self.b_start = QPushButton("▶  Start")
+        self.b_start.setStyleSheet("font-weight:bold;padding:7px 22px;background:#2f6f3e;color:white;")
+        self.b_start.clicked.connect(self.start)
+        self.b_stop = QPushButton("■  Zatrzymaj")
+        self.b_stop.setEnabled(False)
+        self.b_stop.clicked.connect(self.stop)
+        bottom.addWidget(self.total, 1)
+        bottom.addWidget(self.shutdown)
+        bottom.addWidget(self.b_start)
+        bottom.addWidget(self.b_stop)
+        root.addLayout(bottom)
+        self.statusBar().showMessage("Gotowy. Dodaj filmy, wybierz profil i kliknij Start.")
+        self.logtext = []
+        self.update_empty()
+
+    # ---------- profile
+    def all_profiles(self):
+        d = dict(BUILTIN_PROFILES)
+        d.update(self.cfg["profiles"])
+        return d
+
+    def fill_profiles(self):
+        self.prof_combo.blockSignals(True)
+        self.prof_combo.clear()
+        for name in BUILTIN_PROFILES:
+            self.prof_combo.addItem(name, name)
+        if self.cfg["profiles"]:
+            self.prof_combo.insertSeparator(self.prof_combo.count())
+            for name in self.cfg["profiles"]:
+                self.prof_combo.addItem("★ " + name, name)
+        self.prof_combo.insertSeparator(self.prof_combo.count())
+        self.prof_combo.addItem("Z oryginalnego pliku", "__plik__")
+        self.prof_combo.addItem("Własne ustawienia", "__wlasny__")
+        self.prof_combo.blockSignals(False)
+
+    def match_profile(self, prof):
+        for name, p in self.all_profiles().items():
+            if all(p.get(k) == prof.get(k) for k in PROFILE_KEYS):
+                return name
+        return None
+
+    def sel_rows(self):
+        return sorted({i.row() for i in self.table.selectedIndexes()})
+
+    def target_jobs(self):
+        rows = self.sel_rows()
+        return [self.jobs[r] for r in rows if self.jobs[r].state != "pracuje"], rows
+
+    def current_settings(self):
+        """Ustawienia z panelu (dla nowych plików, gdy nic nie jest zaznaczone)."""
+        prof = {k: self.fields[k].currentData() for k in self.fields}
+        prof["quality"] = self.q_slider.value()
+        return prof
+
+    def show_settings(self):
+        """Wypełnia panel ustawieniami pierwszego zaznaczonego filmu (albo domyślnymi)."""
+        self.loading = True
+        rows = self.sel_rows()
+        if rows:
+            j = self.jobs[rows[0]]
+            prof, name, blur = j.prof, j.prof_name, j.blur
+            self.sel_label.setText(f"Ustawienia dla: {os.path.basename(j.path)}" if len(rows) == 1 else
+                                   f"Ustawienia dla {len(rows)} zaznaczonych filmów")
+        else:
+            name = self.cfg.get("last_profile")
+            prof = self.all_profiles().get(name) or self.cfg.get("last_custom") or BUILTIN_PROFILES[
+                "Jak oryginał – najwyższa jakość"]
+            if name not in self.all_profiles():
+                name = "Własne ustawienia"
+            blur = self.cfg["blur"]
+            self.sel_label.setText("Ustawienia dla nowych filmów (zaznacz film na liście, żeby zmienić tylko jego)")
+        for k, cb in self.fields.items():
+            i = cb.findData(prof.get(k))
+            cb.setCurrentIndex(max(0, i))
+        self.q_slider.setValue(int(prof.get("quality", 20)))
+        key = {"Z oryginalnego pliku": "__plik__", "Własne ustawienia": "__wlasny__"}.get(name, name)
+        i = self.prof_combo.findData(key)
+        self.prof_combo.setCurrentIndex(max(0, i if i >= 0 else self.prof_combo.findData("__wlasny__")))
+        self.blur_on.setChecked(bool(blur.get("enabled")))
+        self.effect.setCurrentIndex(max(0, self.effect.findData(blur.get("effect", "blur"))))
+        self.strength.setCurrentIndex(int(blur.get("strength", 2)))
+        self.accuracy.setCurrentIndex(int(blur.get("accuracy", 1)))
+        self.sens.setValue(int(blur.get("sensitivity", 50)))
+        self.margin.setValue(int(blur.get("margin", 35)))
+        self.loading = False
+        self.refresh_labels()
+
+    def refresh_labels(self):
+        self.q_label.setText("Jakość: " + quality_label(self.q_slider.value()) +
+                             ("" if self.fields["encoder"].currentData() == "cpu" else "  (karta AMD)"))
+        copy = self.fields["codec"].currentData() == "copy"
+        for k in ("encoder", "speed", "resolution", "fps", "depth", "crop"):
+            self.fields[k].setEnabled(not copy)
+        self.q_slider.setEnabled(not copy)
+        self.fields["depth"].setEnabled(not copy and self.fields["codec"].currentData() != "h264")
+        self.fields["speed"].setEnabled(not copy and self.fields["encoder"].currentData() == "cpu")
+        on = self.blur_on.isChecked() and not copy
+        self.blur_on.setEnabled(not copy)
+        for w in (self.effect, self.strength, self.accuracy, self.sens, self.margin):
+            w.setEnabled(on)
+        self.sens_l.setText(f"{self.sens.value()}%")
+        self.margin_l.setText(f"{self.margin.value()}%")
+
+    def apply_to_targets(self, prof=None, name=None, blur=None):
+        jobs, rows = self.target_jobs()
+        if not rows:   # nic nie zaznaczone -> zapamiętaj jako domyślne dla nowych plików
+            if prof is not None:
+                self.cfg["last_profile"] = name
+                self.cfg["last_custom"] = prof
+            if blur is not None:
+                self.cfg["blur"] = blur
+            save_cfg(self.cfg)
+            return
+        for j in jobs:
+            if prof is not None:
+                j.prof = dict(prof) if name != "Z oryginalnego pliku" else profile_from_file(j.info)
+                j.prof_name = name
+            if blur is not None:
+                j.blur = dict(blur)
+            r = self.jobs.index(j)
+            self.update_row(r)
+
+    def choose_profile(self, _=None):
+        key = self.prof_combo.currentData()
+        if key == "__wlasny__":
+            return
+        if key == "__plik__":
+            self.profile_from_files()
+            return
+        prof = self.all_profiles()[key]
+        self.apply_to_targets(prof=prof, name=key)
+        self.show_settings() if self.sel_rows() else self._load_prof_fields(prof)
+
+    def _load_prof_fields(self, prof):
+        self.loading = True
+        for k, cb in self.fields.items():
+            cb.setCurrentIndex(max(0, cb.findData(prof.get(k))))
+        self.q_slider.setValue(int(prof.get("quality", 20)))
+        self.loading = False
+        self.refresh_labels()
+
+    def profile_from_files(self):
+        jobs, rows = self.target_jobs()
+        if not rows:
+            self.cfg["last_profile"] = "Z oryginalnego pliku"
+            save_cfg(self.cfg)
+            self.statusBar().showMessage("Nowe filmy dostaną ustawienia ze swojego oryginalnego pliku.", 6000)
+            self.loading = True
+            self.prof_combo.setCurrentIndex(self.prof_combo.findData("__plik__"))
+            self.loading = False
+            return
+        for j in jobs:
+            j.prof = profile_from_file(j.info)
+            j.prof_name = "Z oryginalnego pliku"
+            self.update_row(self.jobs.index(j))
+        self.show_settings()
+
+    def field_changed(self, key):
+        if self.loading:
+            return
+        self.refresh_labels()
+        prof = self.current_settings()
+        jobs, rows = self.target_jobs()
+        if rows:
+            for j in jobs:
+                j.prof[key] = prof[key]
+                j.prof_name = self.match_profile(j.prof) or "Własne ustawienia"
+                self.update_row(self.jobs.index(j))
+            name = jobs[0].prof_name if jobs else "Własne ustawienia"
+        else:
+            name = self.match_profile(prof) or "Własne ustawienia"
+            self.apply_to_targets(prof=prof, name=name)
+        self.loading = True
+        k = {"Własne ustawienia": "__wlasny__", "Z oryginalnego pliku": "__plik__"}.get(name, name)
+        self.prof_combo.setCurrentIndex(max(0, self.prof_combo.findData(k)))
+        self.loading = False
+
+    def save_profile(self):
+        name, ok = QInputDialog.getText(self, "Zapisz profil", "Nazwa profilu (np. „Fuji 4K do archiwum”):")
+        name = (name or "").strip()
+        if not ok or not name:
+            return
+        if name in BUILTIN_PROFILES:
+            QMessageBox.information(self, APP_NAME, "Ta nazwa jest zajęta przez profil wbudowany. Wybierz inną.")
+            return
+        self.cfg["profiles"][name] = self.current_settings()
+        save_cfg(self.cfg)
+        self.fill_profiles()
+        self.apply_to_targets(prof=self.cfg["profiles"][name], name=name)
+        self.show_settings()
+        self.statusBar().showMessage(f"Zapisano profil „{name}”.", 5000)
+
+    def delete_profile(self):
+        key = self.prof_combo.currentData()
+        if key not in self.cfg["profiles"]:
+            QMessageBox.information(self, APP_NAME, "Usunąć można tylko własne profile (oznaczone ★).")
+            return
+        if QMessageBox.question(self, APP_NAME, f"Usunąć profil „{key}”?") != QMessageBox.Yes:
+            return
+        del self.cfg["profiles"][key]
+        save_cfg(self.cfg)
+        self.fill_profiles()
+        for j in self.jobs:
+            if j.prof_name == key:
+                j.prof_name = "Własne ustawienia"
+        self.refresh_table()
+        self.show_settings()
+
+    # ---------- rozmywanie
+    def blur_settings(self):
+        return dict(enabled=self.blur_on.isChecked(), effect=self.effect.currentData(),
+                    strength=self.strength.currentIndex(), accuracy=self.accuracy.currentIndex(),
+                    sensitivity=self.sens.value(), margin=self.margin.value())
+
+    def blur_changed(self):
+        self.refresh_labels()
+        if self.loading:
+            return
+        self.apply_to_targets(blur=self.blur_settings())
+
+    def cell_clicked(self, r, c):
+        if c == 3 and self.jobs[r].state != "pracuje" and self.jobs[r].prof["codec"] != "copy":
+            j = self.jobs[r]
+            j.blur["enabled"] = not j.blur.get("enabled")
+            self.update_row(r)
+            self.show_settings()
+
+    # ---------- lista plików
+    def update_empty(self):
+        self.empty.setVisible(not self.jobs)
+        self.table.setVisible(bool(self.jobs))
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        paths = []
+        for u in e.mimeData().urls():
+            p = u.toLocalFile()
+            if os.path.isdir(p):
+                for root, _, files in os.walk(p):
+                    paths += [os.path.join(root, f) for f in sorted(files)
+                              if os.path.splitext(f)[1].lower() in VID_EXT]
+            elif p:
+                paths.append(p)
+        self.add_files(paths)
+
+    def add_dialog(self):
+        start = self.cfg.get("last_dir", "")
+        files, _ = QFileDialog.getOpenFileNames(self, "Wybierz filmy", start,
+                                                "Filmy (" + " ".join("*" + e for e in sorted(VID_EXT)) +
+                                                ");;Wszystkie pliki (*.*)")
+        if files:
+            self.cfg["last_dir"] = os.path.dirname(files[0])
+            save_cfg(self.cfg)
+            self.add_files(files)
+
+    def add_files(self, paths):
+        have = {j.path for j in self.jobs}
+        name = self.cfg.get("last_profile")
+        base = self.all_profiles().get(name) or self.cfg.get("last_custom") or BUILTIN_PROFILES[
+            "Jak oryginał – najwyższa jakość"]
+        bad = []
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            for p in paths:
+                p = os.path.normpath(p)
+                if p in have:
+                    continue
+                try:
+                    info = probe(p)
+                except Exception as e:
+                    bad.append(f"{os.path.basename(p)}: {e}")
+                    continue
+                if name == "Z oryginalnego pliku":
+                    prof, pname = profile_from_file(info), name
+                else:
+                    prof, pname = base, (name if name in self.all_profiles() else "Własne ustawienia")
+                self.jobs.append(Job(p, info, pname, prof, self.cfg["blur"]))
+                self.table.insertRow(self.table.rowCount())
+                self.update_row(len(self.jobs) - 1)
+                have.add(p)
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.update_empty()
+        if bad:
+            QMessageBox.warning(self, APP_NAME, "Tych plików nie da się otworzyć:\n\n" + "\n".join(bad[:15]))
+
+    def update_row(self, r):
+        j = self.jobs[r]
+        vals = [os.path.basename(j.path), describe(j.info), j.prof_name,
+                "✔" if j.blur.get("enabled") and j.prof["codec"] != "copy" else "–", j.status]
+        for c, v in enumerate(vals):
+            it = self.table.item(r, c)
+            if it is None:
+                it = QTableWidgetItem()
+                self.table.setItem(r, c, it)
+            it.setText(v)
+            if c == 0:
+                it.setToolTip(j.path)
+            if c == 3:
+                it.setTextAlignment(Qt.AlignCenter)
+                it.setToolTip("Kliknij, żeby włączyć lub wyłączyć rozmywanie twarzy dla tego filmu")
+            if c == 4:
+                it.setToolTip(j.error or j.out or "")
+                col = {"gotowe": "#6fcf86", "błąd": "#ff7b7b", "przerwane": "#e6b450",
+                       "pracuje": "#6fa8ff"}.get(j.state)
+                it.setForeground(QColor(col) if col else self.palette().text().color())
+
+    def refresh_table(self):
+        for r in range(len(self.jobs)):
+            self.update_row(r)
+
+    def remove_selected(self):
+        for r in reversed(self.sel_rows()):
+            if self.jobs[r].state == "pracuje":
+                continue
+            del self.jobs[r]
+            self.table.removeRow(r)
+        self.update_empty()
+        self.show_settings()
+
+    def remove_done(self):
+        for r in reversed(range(len(self.jobs))):
+            if self.jobs[r].state == "gotowe":
+                del self.jobs[r]
+                self.table.removeRow(r)
+        self.update_empty()
+
+    def open_result(self, r, c):
+        j = self.jobs[r]
+        target = j.out if j.out and os.path.exists(j.out) else j.path
+        if os.name == "nt":
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(target)])
+
+    def pick_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "Folder na gotowe filmy", self.folder_edit.text())
+        if d:
+            self.folder_edit.setText(d)
+            self.out_folder.setChecked(True)
+            self.out_changed()
+
+    def out_changed(self, *_):
+        self.cfg["out"]["mode"] = "obok" if self.out_next.isChecked() else "folder"
+        self.cfg["out"]["folder"] = self.folder_edit.text()
+        save_cfg(self.cfg)
+
+    # ---------- podgląd
+    def preview(self):
+        rows = self.sel_rows() or ([0] if self.jobs else [])
+        if not rows:
+            QMessageBox.information(self, APP_NAME, "Najpierw dodaj film.")
+            return
+        j = self.jobs[rows[0]]
+        if j.prof["codec"] == "copy":
+            QMessageBox.information(self, APP_NAME, "Przy kodeku „Bez kodowania” nie da się rozmywać twarzy.")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.holder.get()
+        except Exception as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, APP_NAME, f"Nie udało się wczytać wykrywacza twarzy:\n{e}")
+            return
+        QApplication.restoreOverrideCursor()
+        PreviewDialog(self, j, self.holder).exec()
+
+    # ---------- praca
+    def start(self):
+        rows = [r for r, j in enumerate(self.jobs) if j.state in ("czeka", "błąd", "przerwane")]
+        if not rows:
+            QMessageBox.information(self, APP_NAME, "Nie ma filmów do przerobienia. Dodaj filmy do listy.")
+            return
+        if self.out_folder.isChecked() and not self.folder_edit.text():
+            QMessageBox.information(self, APP_NAME, "Wybierz folder na gotowe filmy albo zaznacz „Obok oryginału”.")
+            return
+        for r in rows:
+            j = self.jobs[r]
+            j.state, j.status, j.error = "czeka", "Czeka", ""
+            self.update_row(r)
+        self.done_rows = []
+        self.run_rows = rows
+        self.worker = Worker(self.jobs, rows, dict(self.cfg["out"]), self.holder)
+        self.worker.job_progress.connect(self.on_progress)
+        self.worker.job_done.connect(self.on_done)
+        self.worker.log.connect(self.add_log)
+        self.worker.finished.connect(self.on_finished)
+        self.b_start.setEnabled(False)
+        self.b_stop.setEnabled(True)
+        self.t_start = time.time()
+        self.worker.start()
+
+    def stop(self):
+        if self.worker and QMessageBox.question(self, APP_NAME, "Zatrzymać konwersję? Bieżący film nie zostanie "
+                                                "zapisany.") == QMessageBox.Yes:
+            self.worker.cancel.set()
+
+    def on_progress(self, r, phase, frac, txt):
+        j = self.jobs[r]
+        j.state, j.status = "pracuje", txt
+        self.update_row(r)
+        i = self.run_rows.index(r)
+        tot = (i + frac) / len(self.run_rows)
+        self.total.setValue(int(tot * 1000))
+        self.total.setFormat(f"Film {i + 1} z {len(self.run_rows)}  –  {tot * 100:.0f}%")
+        self.statusBar().showMessage(f"{os.path.basename(j.path)}: {txt}")
+
+    def on_done(self, r, ok, msg):
+        j = self.jobs[r]
+        if ok:
+            size = os.path.getsize(msg) / 1e9 if os.path.exists(msg) else 0
+            j.state, j.status, j.out = "gotowe", f"✔ Gotowe – {os.path.basename(msg)} ({size:.2f} GB)", msg
+        elif msg == "Przerwano":
+            j.state, j.status = "przerwane", "Przerwano"
+        else:
+            j.state, j.status, j.error = "błąd", "✖ Błąd – najedź, żeby zobaczyć", msg
+            self.add_log(f"BŁĄD {j.path}:\n{msg}")
+        self.update_row(r)
+
+    def on_finished(self):
+        self.b_start.setEnabled(True)
+        self.b_stop.setEnabled(False)
+        ok = sum(1 for r in self.run_rows if self.jobs[r].state == "gotowe")
+        bad = sum(1 for r in self.run_rows if self.jobs[r].state == "błąd")
+        self.total.setValue(1000 if ok == len(self.run_rows) else self.total.value())
+        msg = f"Zakończono: gotowe {ok}" + (f", błędy {bad}" if bad else "") + \
+              f"  •  czas {fmt_time(time.time() - self.t_start)}"
+        self.total.setFormat(msg)
+        self.statusBar().showMessage(msg + "  •  dwuklik na filmie otwiera jego folder")
+        cancelled = self.worker.cancel.is_set()
+        self.worker = None
+        if self.shutdown.isChecked() and not cancelled and os.name == "nt":
+            subprocess.Popen(["shutdown", "/s", "/t", "120", "/c",
+                              "Konwerter filmów skończył pracę. Komputer wyłączy się za 2 minuty "
+                              "(anulowanie: shutdown /a)."], creationflags=NO_WINDOW)
+            box = QMessageBox(self)
+            box.setWindowTitle(APP_NAME)
+            box.setText("Wszystko gotowe. Komputer wyłączy się za 2 minuty.")
+            b = box.addButton("Nie wyłączaj", QMessageBox.RejectRole)
+            box.addButton("OK", QMessageBox.AcceptRole)
+            box.exec()
+            if box.clickedButton() == b:
+                subprocess.Popen(["shutdown", "/a"], creationflags=NO_WINDOW)
+
+    # ---------- dziennik, aktualizacje, inne
+    def add_log(self, s):
+        self.logtext.append(f"[{datetime.datetime.now():%H:%M:%S}] {s}")
+        self.logtext = self.logtext[-500:]
+
+    def show_log(self):
+        d = QDialog(self)
+        d.setWindowTitle("Dziennik")
+        d.resize(900, 500)
+        l = QVBoxLayout(d)
+        t = QPlainTextEdit("\n".join(self.logtext) or "(pusto)")
+        t.setReadOnly(True)
+        l.addWidget(t)
+        d.exec()
+
+    def about(self):
+        QMessageBox.about(self, APP_NAME,
+                          f"<b>{APP_NAME} {app_version()}</b><br><br>"
+                          "Konwersja filmów z profilami jakości i automatyczne rozmywanie twarzy.<br>"
+                          "Wykrywanie twarzy: SCRFD (InsightFace), kodowanie: FFmpeg.<br><br>"
+                          f"Ustawienia: {CFG_DIR}")
+
+    def auto_check_update(self):
+        today = datetime.date.today().isoformat()
+        if self.cfg.get("auto_update", True) and self.cfg.get("last_update_check") != today:
+            self.cfg["last_update_check"] = today
+            save_cfg(self.cfg)
+            self.updater.check(manual=False)
+
+    def update_found(self, info):
+        if self.worker:
+            return     # nie przerywamy pracy – zapytamy przy następnym uruchomieniu
+        box = QMessageBox(self)
+        box.setWindowTitle("Nowa wersja")
+        box.setText(f"Dostępna jest nowa wersja programu:\n{info.get('name', '')}\n\nMasz wersję {app_version()}.")
+        b_go = box.addButton("Aktualizuj teraz", QMessageBox.AcceptRole)
+        box.addButton("Później", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() == b_go:
+            save_cfg(self.cfg)
+            download_and_install(self, info)
+
+    def closeEvent(self, e):
+        if self.worker:
+            if QMessageBox.question(self, APP_NAME, "Trwa konwersja. Przerwać i zamknąć program?") != QMessageBox.Yes:
+                e.ignore()
+                return
+            self.worker.cancel.set()
+            self.worker.wait(5000)
+        try:
+            self.cfg["geom"] = bytes(self.saveGeometry().toBase64()).decode("ascii")
+        except Exception:
+            pass
+        save_cfg(self.cfg)
+        super().closeEvent(e)
+
+
+# ---------------------------------------------------------------- wygląd
+def dark_palette():
+    from PySide6.QtGui import QPalette
+    p = QPalette()
+    base, alt, text = QColor("#1e2227"), QColor("#262b31"), QColor("#e3e7eb")
+    p.setColor(QPalette.Window, QColor("#23272d"))
+    p.setColor(QPalette.WindowText, text)
+    p.setColor(QPalette.Base, base)
+    p.setColor(QPalette.AlternateBase, alt)
+    p.setColor(QPalette.ToolTipBase, QColor("#2f353c"))
+    p.setColor(QPalette.ToolTipText, text)
+    p.setColor(QPalette.Text, text)
+    p.setColor(QPalette.Button, QColor("#2c3238"))
+    p.setColor(QPalette.ButtonText, text)
+    p.setColor(QPalette.BrightText, QColor("#ff6b6b"))
+    p.setColor(QPalette.Highlight, QColor("#3b6ea5"))
+    p.setColor(QPalette.HighlightedText, QColor("#ffffff"))
+    p.setColor(QPalette.Link, QColor("#6fa8ff"))
+    p.setColor(QPalette.PlaceholderText, QColor("#7d8791"))
+    for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
+        p.setColor(QPalette.Disabled, role, QColor("#6b737b"))
+    return p
+
+
+def make_icon():
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#2f5597"))
+    p.drawRoundedRect(4, 14, 42, 36, 7, 7)
+    p.drawPolygon(QPolygon([QPoint(44, 26), QPoint(60, 16), QPoint(60, 48), QPoint(44, 38)]))
+    p.setBrush(QColor("#ffffff"))
+    p.drawEllipse(15, 22, 20, 20)
+    p.setBrush(QColor("#9bb7e0"))
+    for x, y in ((19, 27), (26, 27), (19, 33), (26, 33)):
+        p.drawRect(x, y, 6, 6)
+    p.end()
+    return QIcon(pm)
+
+
+def main():
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("bari12pl.KonwerterFilmow")
+        except Exception:
+            pass
+    app = QApplication(sys.argv)
+    try:
+        from PySide6.QtCore import QTranslator, QLibraryInfo, QLocale
+        for name in ("qtbase", "qt"):
+            tr = QTranslator(app)
+            if tr.load(QLocale(QLocale.Polish, QLocale.Poland), name, "_",
+                       QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
+                app.installTranslator(tr)
+                break
+    except Exception:
+        pass
+    app.setApplicationName(APP_NAME)
+    app.setStyle("Fusion")
+    ico = res_path("ikona.ico")
+    app.setWindowIcon(QIcon(ico) if ico else make_icon())
+    app.setPalette(dark_palette())
+    w = MainWindow()
+    w.show()
+    if len(sys.argv) > 1:
+        w.add_files([a for a in sys.argv[1:] if os.path.isfile(a)])
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
