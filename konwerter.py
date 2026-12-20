@@ -855,6 +855,95 @@ def grab_frame(info, prof, t, max_w=1280):
     return np.frombuffer(r.stdout[:w * h * 3], np.uint8).reshape(h, w, 3).copy()
 
 
+# ---------------------------------------------------------------- szacowanie rozmiaru pliku
+def _audio_bytes(wi, prof):
+    a = prof.get("audio", "orig")
+    if a == "none" or not wi.get("acodec"):
+        return 0
+    if a == "orig":
+        if prof.get("codec") == "copy" or not wi.get("merged"):
+            args = audio_args(prof, wi)
+            if "copy" in args:
+                kb = sum((sg["info"].get("abitrate") or 256000) * sg["dur"] for sg in wi["sources"]) / 8
+                return kb
+        return 320000 / 8 * wi["duration"]
+    return int(a[3:]) * 1000 / 8 * wi["duration"]
+
+
+def estimate_size(wi, prof):
+    """Szybkie szacowanie (bez kodowania): (rozmiar, od, do) w bajtach."""
+    dur = wi["duration"]
+    if prof["codec"] == "copy":
+        v = sum((sg["info"]["bitrate"] or sg["info"]["size"] * 8 / max(1, sg["info"]["duration"])) * sg["dur"]
+                for sg in wi["sources"]) / 8
+        if prof.get("audio") not in ("orig", None):
+            v = v - sum((sg["info"].get("abitrate") or 0) * sg["dur"] for sg in wi["sources"]) / 8 + _audio_bytes(wi, prof)
+        return v, v * 0.97, v * 1.03
+    crop, W, H = plan_geometry(wi, prof)
+    fps = out_fps(wi, prof)
+    q = int(prof["quality"])
+    bpp = 0.11 * 2 ** ((23 - q) / 6.0) * ((1920 * 1080) / (W * H)) ** 0.3 * (30.0 / fps) ** 0.3
+    if prof["codec"] == "h265":
+        bpp *= 0.6
+    if prof.get("encoder") in ("gpu", "amd"):
+        bpp *= 1.35
+    else:
+        bpp *= {"veryfast": 1.15, "fast": 1.0, "medium": 0.97, "slow": 0.93}.get(prof.get("speed"), 1.0)
+    v = bpp * W * H * fps * dur / 8
+    # nie więcej niż kilka razy oryginał (przy bardzo wysokiej jakości)
+    src = sum(sg["info"]["size"] * sg["dur"] / max(0.1, sg["info"]["duration"]) for sg in wi["sources"])
+    v = min(v, src * 3)
+    a = _audio_bytes(wi, prof)
+    return v + a, v * 0.55 + a, v * 1.7 + a
+
+
+def sample_size(wi, prof, cancel=None, log=lambda s: None):
+    """Dokładniejsze szacowanie: koduje 3 krótkie próbki (po 2 s) i przelicza na cały film."""
+    import tempfile
+    dur = wi["duration"]
+    if prof["codec"] == "copy":
+        return estimate_size(wi, prof)[0], 5.0
+    piece = 2.0
+    if dur <= 8:
+        parts = [(sg["path"], sg["info"], sg["start"], sg["start"] + sg["dur"]) for sg in wi["sources"]]
+        total = dur
+    else:
+        parts = []
+        for f in (0.2, 0.5, 0.8):
+            path, inf, lt = locate(wi, dur * f)
+            lt = min(lt, max(0.0, inf["duration"] - piece))
+            parts.append((path, inf, lt, lt + piece))
+        total = piece * len(parts)
+    sub = work_info(parts)
+    sub["width"], sub["height"], sub["fps"] = wi["width"], wi["height"], wi["fps"]
+    p2 = dict(prof, audio="none")
+    out = os.path.join(tempfile.gettempdir(), f"konwerter_probka_{os.getpid()}.{prof.get('container', 'mp4')}")
+    cmd, _ = build_encode_cmd(sub, p2, out, None, None, log)
+    t0 = time.time()
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                         creationflags=NO_WINDOW)
+    while p.poll() is None:
+        if cancel is not None and cancel.is_set():
+            p.kill()
+            return None
+        time.sleep(0.1)
+    try:
+        size = os.path.getsize(out)
+        os.remove(out)
+    except Exception:
+        return None
+    if p.returncode != 0 or size < 1000:
+        return None
+    speed = max(0.0, time.time() - t0 - 0.6) / total        # sekund pracy na sekundę filmu
+    return size / total * dur + _audio_bytes(wi, prof), speed * dur
+
+
+def fmt_size(b):
+    if b >= 1e9:
+        return f"{b / 1e9:.2f} GB"
+    return f"{b / 1e6:.0f} MB" if b >= 1e6 else f"{b / 1e3:.0f} kB"
+
+
 # ---------------------------------------------------------------- ręcznie zaznaczone obszary
 def _make_tracker():
     for name in ("TrackerCSRT_create", "TrackerKCF_create", "TrackerMIL_create"):
@@ -1123,7 +1212,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QSplitter, QV
                                QPlainTextEdit, QToolButton)
 
 APP_NAME = "Konwerter filmów"
-VERSION = "1.4"
+VERSION = "1.5"
 GITHUB_REPO = "bari12pl/KonwerterFilmow"
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "KonwerterFilmow")
 CFG_FILE = os.path.join(CFG_DIR, "ustawienia.json")
@@ -1766,6 +1855,7 @@ COLS = ["Plik", "Informacje", "Profil", "Twarze", "Stan"]
 
 class MainWindow(QMainWindow):
     gpu_found = Signal(str)
+    est_ready = Signal(int, object)
 
     def __init__(self):
         super().__init__()
@@ -1804,6 +1894,15 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(4000, self.auto_check_update)
         self.gpu_vendor = None
         self.gpu_found.connect(self.on_gpu_found)
+        self.est_gen = 0
+        self.est_cancel = threading.Event()
+        self.est_cache = {}
+        self.est_ready.connect(self.on_estimate)
+        self.est_timer = QTimer(self, singleShot=True, interval=1200)
+        self.est_timer.timeout.connect(self.sample_estimate)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.row_menu)
+        self.update_estimate()
         threading.Thread(target=lambda: self.gpu_found.emit(gpu_name() or ""), daemon=True).start()
         if not res_path("ffmpeg.exe") and not shutil.which("ffmpeg"):
             QTimer.singleShot(500, lambda: QMessageBox.warning(self, APP_NAME, "Nie znaleziono programu ffmpeg."))
@@ -1943,6 +2042,10 @@ class MainWindow(QMainWindow):
                 r += 1
                 g.addWidget(self.q_label, r, 1)
                 r += 1
+        self.est = QLabel()
+        self.est.setWordWrap(True)
+        self.est.setStyleSheet("background:#2a3038;padding:6px;border-radius:4px;")
+        g.addWidget(self.est, r, 0, 1, 2)
         g.setColumnStretch(1, 1)
         pl.addWidget(gp)
 
@@ -2118,6 +2221,8 @@ class MainWindow(QMainWindow):
         self.margin.setValue(int(blur.get("margin", 35)))
         self.loading = False
         self.refresh_labels()
+        if hasattr(self, "est_cache"):
+            self.update_estimate()
 
     def refresh_labels(self):
         self.q_label.setText("Jakość: " + quality_label(self.q_slider.value()) +
@@ -2137,6 +2242,121 @@ class MainWindow(QMainWindow):
         self.sens_l.setText(f"{self.sens.value()}%")
         self.margin_l.setText(f"{self.margin.value()}%")
 
+    def touch(self, j):
+        """Zmieniono ustawienia gotowego filmu – można go zrobić jeszcze raz."""
+        if j.state in ("gotowe", "błąd", "przerwane"):
+            j.state, j.status, j.error = "czeka", "Czeka – nowe ustawienia", ""
+
+    # ---------- szacowanie rozmiaru i czasu
+    def est_key(self, j):
+        return (id(j), json.dumps(j.prof, sort_keys=True), j.start, j.end, len(j.parts or []))
+
+    def update_estimate(self):
+        rows = self.sel_rows()
+        if not rows:
+            self.est.setText("Zaznacz film na liście, żeby zobaczyć, ile zajmie i jak długo potrwa.")
+            return
+        jobs = [self.jobs[r] for r in rows]
+        tot, lo, hi, src = 0, 0, 0, 0
+        exact, t_sum, all_exact = 0, 0, True
+        for j in jobs:
+            wi = j.work()
+            e = estimate_size(wi, j.prof)
+            tot, lo, hi = tot + e[0], lo + e[1], hi + e[2]
+            src += sum(sg["info"]["size"] * sg["dur"] / max(0.1, sg["info"]["duration"]) for sg in wi["sources"])
+            c = self.est_cache.get(self.est_key(j))
+            if c:
+                exact += c[0]
+                t_sum += c[1] + (wi["duration"] * 0.6 if j.blur.get("enabled") and j.prof["codec"] != "copy" else 0)
+            else:
+                all_exact = False
+        head = "Szacunek dla " + (f"{len(jobs)} filmów" if len(jobs) > 1 else "tego filmu") + \
+            f"  (oryginał: {fmt_size(src)}):<br>"
+        if all_exact:
+            txt = (f"<b>Plik: ok. {fmt_size(exact)}</b> ({exact / max(1, src) * 100:.0f}% oryginału)<br>"
+                   f"<b>Czas: ok. {fmt_time(t_sum)}</b>")
+            if any(j.blur.get("enabled") and j.prof["codec"] != "copy" for j in jobs):
+                txt += " (z szukaniem twarzy – to zgrubne)"
+            txt += "<br><span style='color:#9aa4ae'>Policzone na próbce z filmu.</span>"
+        else:
+            txt = (f"<b>Plik: ok. {fmt_size(tot)}</b> (od {fmt_size(lo)} do {fmt_size(hi)})<br>"
+                   "<span style='color:#9aa4ae'>Liczę dokładniej na próbce z filmu…</span>")
+        self.est.setText(head + txt)
+        if not all_exact:
+            self.est_timer.start()
+
+    def sample_estimate(self):
+        if self.worker:                      # nie przeszkadzamy w konwersji
+            self.est.setText(self.est.text().replace("Liczę dokładniej na próbce z filmu…",
+                                                     "Dokładny szacunek po zakończeniu konwersji."))
+            return
+        self.est_cancel.set()
+        self.est_cancel = threading.Event()
+        cancel = self.est_cancel
+        self.est_gen += 1
+        gen = self.est_gen
+        todo = [(self.est_key(j), j.work(), dict(j.prof)) for j in (self.jobs[r] for r in self.sel_rows())
+                if self.est_key(j) not in self.est_cache][:4]
+
+        def work():
+            res = {}
+            for key, wi, prof in todo:
+                if cancel.is_set():
+                    return
+                try:
+                    r = sample_size(wi, prof, cancel)
+                except Exception:
+                    r = None
+                if r:
+                    res[key] = r
+            if not cancel.is_set():
+                self.est_ready.emit(gen, res)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_estimate(self, gen, res):
+        self.est_cache.update(res)
+        if gen == self.est_gen:
+            self.update_estimate()
+
+    # ---------- menu prawego przycisku
+    def row_menu(self, pos):
+        r = self.table.rowAt(pos.y())
+        if r < 0:
+            return
+        if r not in self.sel_rows():
+            self.table.selectRow(r)
+        j = self.jobs[r]
+        m = QMenu(self)
+        a1 = m.addAction("Dodaj jeszcze raz (z innymi ustawieniami)")
+        a2 = m.addAction("Zrób ponownie")
+        a2.setEnabled(j.state in ("gotowe", "błąd", "przerwane"))
+        m.addSeparator()
+        a3 = m.addAction("Pokaż w folderze")
+        a4 = m.addAction("Usuń z listy")
+        act = m.exec(self.table.viewport().mapToGlobal(pos))
+        if act == a1:
+            self.duplicate(j)
+        elif act == a2:
+            j.state, j.status, j.error = "czeka", "Czeka", ""
+            self.update_row(r)
+        elif act == a3:
+            self.open_result(r, 0)
+        elif act == a4:
+            self.remove_selected()
+
+    def duplicate(self, j):
+        import copy
+        n = Job(j.path, j.info, j.prof_name, j.prof, j.blur)
+        n.blur["manual"] = copy.deepcopy(j.blur.get("manual", []))
+        n.start, n.end, n.merge_name = j.start, j.end, j.merge_name
+        n.parts = list(j.parts) if j.parts else None
+        self.jobs.append(n)
+        self.table.insertRow(self.table.rowCount())
+        self.update_row(len(self.jobs) - 1)
+        self.table.clearSelection()
+        self.table.selectRow(len(self.jobs) - 1)
+        self.statusBar().showMessage("Dodano kopię – zmień jej ustawienia po prawej. Gotowy plik dostanie numer (2).", 7000)
+
     def apply_to_targets(self, prof=None, name=None, blur=None):
         jobs, rows = self.target_jobs()
         if not rows:   # nic nie zaznaczone -> zapamiętaj jako domyślne dla nowych plików
@@ -2153,6 +2373,7 @@ class MainWindow(QMainWindow):
                 j.prof_name = name
             if blur is not None:
                 j.blur = dict(blur, manual=j.blur.get("manual", []))
+            self.touch(j)
             r = self.jobs.index(j)
             self.update_row(r)
 
@@ -2199,6 +2420,7 @@ class MainWindow(QMainWindow):
         jobs, rows = self.target_jobs()
         if rows:
             for j in jobs:
+                self.touch(j)
                 j.prof[key] = prof[key]
                 j.prof_name = self.match_profile(j.prof) or "Własne ustawienia"
                 self.update_row(self.jobs.index(j))
@@ -2210,6 +2432,7 @@ class MainWindow(QMainWindow):
         k = {"Własne ustawienia": "__wlasny__", "Z oryginalnego pliku": "__plik__"}.get(name, name)
         self.prof_combo.setCurrentIndex(max(0, self.prof_combo.findData(k)))
         self.loading = False
+        self.update_estimate()
 
     def save_profile(self):
         name, ok = QInputDialog.getText(self, "Zapisz profil", "Nazwa profilu (np. „Fuji 4K do archiwum”):")
@@ -2258,6 +2481,7 @@ class MainWindow(QMainWindow):
         if c == 3 and self.jobs[r].state != "pracuje" and self.jobs[r].prof["codec"] != "copy":
             j = self.jobs[r]
             j.blur["enabled"] = not j.blur.get("enabled")
+            self.touch(j)
             self.update_row(r)
             self.show_settings()
 
@@ -2424,9 +2648,9 @@ class MainWindow(QMainWindow):
         if d.exec() == QDialog.Accepted:
             j.start = d.a if d.a > 0.05 else 0.0
             j.end = d.b if d.b < j.info["duration"] - 0.05 else 0.0
-            if j.state != "czeka":
-                j.state, j.status = "czeka", "Czeka"
+            self.touch(j)
             self.update_row(rows[0])
+            self.update_estimate()
 
     def merge(self):
         rows = self.sel_rows()
@@ -2495,7 +2719,9 @@ class MainWindow(QMainWindow):
         i = self.run_rows.index(r)
         tot = (i + frac) / len(self.run_rows)
         self.total.setValue(int(tot * 1000))
-        self.total.setFormat(f"Film {i + 1} z {len(self.run_rows)}  –  {tot * 100:.0f}%")
+        el = time.time() - self.t_start
+        left = f"  –  do końca wszystkich ok. {fmt_time(el / tot * (1 - tot))}" if tot > 0.02 and el > 10 else ""
+        self.total.setFormat(f"Film {i + 1} z {len(self.run_rows)}  –  {tot * 100:.0f}%{left}")
         self.statusBar().showMessage(f"{os.path.basename(j.path)}: {txt}")
 
     def on_done(self, r, ok, msg):
@@ -2522,6 +2748,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(msg + "  •  dwuklik na filmie otwiera jego folder")
         cancelled = self.worker.cancel.is_set()
         self.worker = None
+        self.update_estimate()
         if self.shutdown.isChecked() and not cancelled and os.name == "nt":
             subprocess.Popen(["shutdown", "/s", "/t", "120", "/c",
                               "Konwerter filmów skończył pracę. Komputer wyłączy się za 2 minuty "
