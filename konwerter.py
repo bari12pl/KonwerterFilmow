@@ -92,6 +92,7 @@ def describe(info):
 
 # ---------------------------------------------------------------- profile
 CODECS = {"h264": "H.264 (wszędzie się odtworzy)", "h265": "H.265 / HEVC (mniejszy plik)",
+          "av1": "AV1 (najmniejszy plik, wolny, nowsze urządzenia)",
           "copy": "Bez kodowania (tylko zmiana pojemnika/dźwięku)"}
 ENCODERS = {"cpu": "Procesor (najlepsza jakość)", "gpu": "Karta graficzna (dużo szybciej)"}
 RESOLUTIONS = {"orig": "Jak w oryginale", "3840": "4K (3840)", "2560": "2,5K (2560)",
@@ -122,6 +123,15 @@ BUILTIN_PROFILES = {
     "Mały plik – telefon / WhatsApp": dict(codec="h264", encoder="cpu", quality=26, speed="fast",
                                            resolution="1280", fps="30", depth="8", crop="orig",
                                            audio="aac128", container="mp4"),
+    "Najmniejszy plik – H.265 (wolno)": dict(codec="h265", encoder="cpu", quality=24, speed="slow",
+                                              resolution="orig", fps="orig", depth="10", crop="orig",
+                                              audio="aac128", container="mp4"),
+    "Najmniejszy plik – AV1 (bardzo wolno)": dict(codec="av1", encoder="cpu", quality=24, speed="medium",
+                                                  resolution="orig", fps="orig", depth="10", crop="orig",
+                                                  audio="aac128", container="mp4"),
+    "Archiwum – mały plik, bardzo wysoka jakość": dict(codec="h265", encoder="cpu", quality=20, speed="slow",
+                                                       resolution="orig", fps="orig", depth="10", crop="orig",
+                                                       audio="aac192", container="mp4"),
     "Szybko – karta graficzna (H.265)": dict(codec="h265", encoder="gpu", quality=22, speed="fast",
                                        resolution="orig", fps="orig", depth="10", crop="orig",
                                        audio="aac320", container="mp4"),
@@ -554,7 +564,7 @@ def hw_encoder(codec, depth):
     with _hw_lock:
         if key in _hw_cache:
             return _hw_cache[key]
-        base = "hevc" if codec == "h265" else "h264"
+        base = {"h265": "hevc", "av1": "av1"}.get(codec, "h264")
         pix = "p010le" if depth == 10 else "nv12"
         found = (None, None)
         for suf, vendor in HW_VENDORS:
@@ -595,9 +605,12 @@ def video_codec_args(prof, depth, info, log=lambda s: None):
             log(f"Kodowanie na karcie graficznej {vendor} ({hw})")
         else:
             log("Ta karta graficzna nie umie kodować tego formatu – koduje procesor.")
+    if hw and c == "av1":
+        q = q + 10                          # AV1 ma inną skalę jakości
     if hw and hw.endswith("_amf"):
+        sc = 4 if c == "av1" else 1         # AMF AV1: skala 0–255
         a += ["-c:v", hw, "-quality", "quality" if sp in ("medium", "slow") else "balanced",
-              "-rc", "cqp", "-qp_i", str(q), "-qp_p", str(min(51, q + 2))]
+              "-rc", "cqp", "-qp_i", str(q * sc), "-qp_p", str(min(51 * sc, (q + 2) * sc))]
         if c == "h264":
             a += ["-qp_b", str(min(51, q + 4))]
     elif hw and hw.endswith("_nvenc"):
@@ -606,6 +619,9 @@ def video_codec_args(prof, depth, info, log=lambda s: None):
     elif hw and hw.endswith("_qsv"):
         a += ["-c:v", hw, "-preset", "slower" if sp in ("medium", "slow") else "medium",
               "-global_quality", str(q)]
+    elif c == "av1":
+        a += ["-c:v", "libsvtav1", "-preset", {"veryfast": "10", "fast": "8", "medium": "6", "slow": "4"}.get(sp, "8"),
+              "-crf", str(min(63, q + 10)), "-svtav1-params", "tune=0:film-grain=0"]
     elif c == "h265":
         a += ["-c:v", "libx265", "-preset", sp, "-crf", str(q), "-x265-params", "log-level=error"]
     else:
@@ -629,10 +645,21 @@ def out_pix_fmt(prof, depth):
     return "yuv420p10le" if depth == 10 else "yuv420p"
 
 
+def audio_filter(prof):
+    f = []
+    if prof.get("wind"):
+        f.append("highpass=f=100,afftdn=nf=-30:nr=12")          # dudnienie wiatru i szum
+    if prof.get("loud"):
+        f.append("loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000")  # równa głośność
+    return ",".join(f)
+
+
 def audio_args(prof, info):
     a = prof.get("audio", "orig")
     if not info.get("acodec") or a == "none":
         return ["-an"]
+    if a == "orig" and audio_filter(prof):
+        return ["-c:a", "aac", "-b:a", "320k"]
     if a == "orig":
         if info.get("merged"):
             return ["-c:a", "aac", "-b:a", "320k"]
@@ -780,13 +807,20 @@ def build_encode_cmd(info, prof, out_path, blur=None, mask_wh=None, log=lambda s
             inp = ["-f", "concat", "-safe", "0", "-i", lst]
         else:
             inp = input_args(info)
-        cmd = ff + inp + ["-map", "0:v:0", "-map", "0:a?", "-c:v", "copy"] + audio_args(prof, dict(info, merged=False)) + \
+        af = audio_filter(prof)
+        cmd = ff + inp + ["-map", "0:v:0", "-map", "0:a?", "-c:v", "copy"] + (["-af", af] if af and info.get("acodec") else []) + \
+            audio_args(prof, dict(info, merged=False)) + \
             ["-map_metadata", "0"] + container_args(prof)
         return cmd + ["-progress", "pipe:1", "-nostats", out_path], fps
     ff += input_args(info)
     want_audio = prof.get("audio") != "none" and bool(info.get("acodec"))
     prefix, vlab, alab = source_graph(info, want_audio, depth)
+    af = audio_filter(prof) if want_audio else ""
+    if alab and af:
+        prefix += f"{alab}{af}[ad];"
+        alab = "[ad]"
     amap = ["-map", alab] if alab else ["-map", "0:a?"]
+    af_simple = ["-af", af] if (af and not alab) else []
     pre = pre_filters(info, prof, crop, W, H, fps, bool(blur))
     pix = out_pix_fmt(prof, depth)
     if blur:
@@ -808,7 +842,7 @@ def build_encode_cmd(info, prof, out_path, blur=None, mask_wh=None, log=lambda s
     else:
         vf = ",".join(pre + [f"format={pix}"])
         cmd = ff + ["-map", "0:v:0", "-map", "0:a?", "-vf", vf]
-    cmd += video_codec_args(prof, depth, info, log) + audio_args(prof, info)
+    cmd += video_codec_args(prof, depth, info, log) + af_simple + audio_args(prof, info)
     cmd += ["-map_metadata", "0", "-map_chapters", "-1"] + container_args(prof)
     cmd += ["-progress", "pipe:1", "-nostats", out_path]
     return cmd, fps
@@ -885,6 +919,8 @@ def estimate_size(wi, prof):
     bpp = 0.11 * 2 ** ((23 - q) / 6.0) * ((1920 * 1080) / (W * H)) ** 0.3 * (30.0 / fps) ** 0.3
     if prof["codec"] == "h265":
         bpp *= 0.6
+    elif prof["codec"] == "av1":
+        bpp *= 0.45
     if prof.get("encoder") in ("gpu", "amd"):
         bpp *= 1.35
     else:
@@ -938,6 +974,45 @@ def sample_size(wi, prof, cancel=None, log=lambda s: None):
     return size / total * dur + _audio_bytes(wi, prof), speed * dur
 
 
+RES_STEPS = ["orig", "3840", "2560", "1920", "1280", "854"]
+
+
+def fit_to_size(wi, prof, target, cancel=None, log=lambda s: None, progress=lambda f: None):
+    """Dobiera jakość (a w razie potrzeby rozdzielczość), żeby plik zmieścił się w target bajtów."""
+    _, W0, H0 = plan_geometry(wi, dict(prof, resolution="orig"))
+    long0 = max(W0, H0)
+    cur = prof.get("resolution", "orig")
+    lim = long0 if cur == "orig" else int(cur)
+    cands = [cur] + [r for r in RES_STEPS[1:] if int(r) < lim]
+    goal = target * 0.92
+    n = 0
+    for ri, r in enumerate(cands):
+        p = dict(prof, resolution=r)
+        last = ri == len(cands) - 1
+        lo, hi = 14, (45 if last else 32)
+        sm = sample_size(wi, dict(p, quality=hi), cancel)
+        n += 1
+        progress(min(0.9, n / 8))
+        if sm is None:
+            return None
+        if sm[0] > goal and not last:
+            log(f"Przy rozdzielczości {r} nawet niska jakość nie mieści się w limicie – zmniejszam rozdzielczość.")
+            continue
+        if sm[0] > goal:
+            return dict(p, quality=hi)
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            sm = sample_size(wi, dict(p, quality=mid), cancel)
+            n += 1
+            progress(min(0.9, n / 8))
+            if sm and sm[0] <= goal:
+                hi = mid
+            else:
+                lo = mid
+        return dict(p, quality=hi)
+    return dict(prof, resolution=cands[-1], quality=45)
+
+
 def fmt_size(b):
     if b >= 1e9:
         return f"{b / 1e9:.2f} GB"
@@ -956,71 +1031,221 @@ def _make_tracker():
     return None
 
 
+class ObjectFollower:
+    """Śledzi jedną zaznaczoną rzecz (twarz, kota, tablicę…) klatka po klatce.
+    Gdy ją zgubi, szuka jej po wyglądzie w coraz większym obszarze i podejmuje śledzenie na nowo."""
+
+    def __init__(self, frame, box, fps):
+        H, W = frame.shape[:2]
+        self.fps = fps
+        self.box = box                                   # x, y, w, h w ułamkach
+        self.lost = 0
+        self.n = 0
+        self._init(frame)
+
+    def _px(self, frame, box):
+        H, W = frame.shape[:2]
+        x, y = int(box[0] * W), int(box[1] * H)
+        w, h = max(6, int(box[2] * W)), max(6, int(box[3] * H))
+        x, y = min(max(0, x), W - w), min(max(0, y), H - h)
+        return x, y, w, h
+
+    def _init(self, frame):
+        f = np.ascontiguousarray(frame)
+        x, y, w, h = self._px(f, self.box)
+        self.trk = _make_tracker()
+        if self.trk is not None:
+            try:
+                self.trk.init(f, (x, y, w, h))
+            except Exception:
+                self.trk = None
+        g = cv2.cvtColor(f, cv2.COLOR_RGB2GRAY)
+        self.tpl = g[y:y + h, x:x + w].copy()
+
+    def _search(self, frame, scale):
+        """Szukanie po wyglądzie (dopasowanie wzorca) wokół ostatniego położenia."""
+        if self.tpl is None or self.tpl.size == 0:
+            return None
+        g = cv2.cvtColor(np.ascontiguousarray(frame), cv2.COLOR_RGB2GRAY)
+        H, W = g.shape
+        x, y, w, h = self._px(frame, self.box)
+        cx, cy = x + w / 2, y + h / 2
+        rw, rh = w * scale, h * scale
+        x0, y0 = int(max(0, cx - rw)), int(max(0, cy - rh))
+        x1, y1 = int(min(W, cx + rw)), int(min(H, cy + rh))
+        best = None
+        for sc in (0.8, 1.0, 1.25):
+            t = cv2.resize(self.tpl, (max(6, int(self.tpl.shape[1] * sc)), max(6, int(self.tpl.shape[0] * sc))))
+            reg = g[y0:y1, x0:x1]
+            if reg.shape[0] <= t.shape[0] or reg.shape[1] <= t.shape[1]:
+                continue
+            res = cv2.matchTemplate(reg, t, cv2.TM_CCOEFF_NORMED)
+            _, mv, _, ml = cv2.minMaxLoc(res)
+            if best is None or mv > best[0]:
+                best = (mv, (x0 + ml[0]) / W, (y0 + ml[1]) / H, t.shape[1] / W, t.shape[0] / H)
+        if best and best[0] > 0.6:
+            return best[1:]
+        return None
+
+    def step(self, frame, dets=()):
+        """Zwraca pole (x, y, w, h) albo None, gdy rzecz zniknęła z kadru na dłużej."""
+        self.n += 1
+        ok = False
+        if self.trk is not None:
+            try:
+                ok, bb = self.trk.update(np.ascontiguousarray(frame))
+            except Exception:
+                ok = False
+            if ok:
+                H, W = frame.shape[:2]
+                nb = (bb[0] / W, bb[1] / H, bb[2] / W, bb[3] / H)
+                # śledzenie odjechało daleko w jednej klatce – nie ufamy
+                if abs(nb[0] - self.box[0]) > 0.25 or abs(nb[1] - self.box[1]) > 0.25:
+                    ok = False
+                else:
+                    self.box = nb
+        if not ok:
+            self.lost += 1
+            found = self._search(frame, 1.5 + min(self.lost, 30) * 0.3)
+            if found is None and self.lost % 8 == 0:
+                found = self._search(frame, 50)                     # cały kadr
+            if found is not None:
+                self.box, self.lost = found, 0
+                self._init(frame)
+        else:
+            self.lost = 0
+        # podepnij do wykrytej twarzy, jeśli się pokrywa (twarz to najpewniejsze położenie)
+        bx = self.box
+        best, bi = 0.3, None
+        for d in dets:
+            iou = _iou((bx[0], bx[1], bx[0] + bx[2], bx[1] + bx[3]), d[:4])
+            if iou > best:
+                best, bi = iou, d
+        if bi is not None:
+            self.box = (bi[0], bi[1], bi[2] - bi[0], bi[3] - bi[1])
+            self.lost = 0
+        if self.n % 15 == 0 and self.lost == 0:
+            self._init(frame)                       # odśwież wygląd (rzecz może się obrócić)
+        if self.lost > self.fps * 3:
+            return None
+        g = 1.0 + min(self.lost, self.fps) / max(1.0, self.fps) * 0.4   # zgubiona: większe pole
+        x, y, w, h = self.box
+        return (x - w * (g - 1) / 2, y - h * (g - 1) / 2, w * g, h * g)
+
+
+def sub_sources(wi, t, length):
+    """Kawałek gotowego filmu od t przez length sekund – jako lista źródeł do work_info."""
+    out, off = [], 0.0
+    end = t + length
+    for sg in wi["sources"]:
+        a, b = off, off + sg["dur"]
+        lo, hi = max(a, t), min(b, end)
+        if hi - lo > 0.05:
+            out.append((sg["path"], sg["info"], sg["start"] + (lo - a), sg["start"] + (hi - a)))
+        off = b
+    return out
+
+
+def _read_frames(cmd, dw, dh, cancel=None):
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    fr = []
+    fsz = dw * dh * 3
+    try:
+        while True:
+            if cancel is not None and cancel.is_set():
+                p.kill()
+                raise Cancelled()
+            b = p.stdout.read(fsz)
+            if not b or len(b) < fsz:
+                break
+            fr.append(np.frombuffer(b, np.uint8).reshape(dh, dw, 3))
+    finally:
+        if p.poll() is None:
+            p.kill()
+    return fr
+
+
+def track_backward(region, wi, prof, dw, dh, fps, cancel=None, log=lambda s: None):
+    """Śledzenie wstecz: od chwili zaznaczenia do początku (albo do „od”), kawałkami po 4 s."""
+    out = {}
+    seed = region.get("seed", region["t0"])
+    stop = region["t0"]
+    if seed - stop < 0.05:
+        return out
+    fol = None
+    end = seed
+    while end > stop + 0.01:
+        start = max(stop, end - 4.0)
+        sub = work_info(sub_sources(wi, start, end - start + (1.0 / fps if fol is None else 0)))
+        sub["width"], sub["height"], sub["fps"] = wi["width"], wi["height"], wi["fps"]
+        frames = _read_frames(build_analysis_cmd(sub, prof, dw, dh), dw, dh, cancel)
+        if not frames:
+            break
+        i0 = int(round(start * fps))
+        for i in range(len(frames) - 1, -1, -1):
+            idx = i0 + i
+            if fol is None:
+                fol = ObjectFollower(frames[i], (region["x"], region["y"], region["w"], region["h"]), fps)
+                out[idx] = fol.box
+                continue
+            b = fol.step(frames[i])
+            if b is None:
+                log("Śledzenie wstecz: zaznaczona rzecz zniknęła – koniec śledzenia wstecz.")
+                return out
+            out[idx] = b
+        end = start
+    return out
+
+
 class ManualTracker:
-    """Ręcznie zaznaczone twarze/obszary: stałe albo śledzone (z podpięciem do wykrytych twarzy)."""
+    """Ręcznie zaznaczone obszary: stałe albo śledzone (do przodu w głównym przebiegu, wstecz osobno)."""
 
     def __init__(self, regions, fps):
         self.regions = [dict(r) for r in (regions or [])]
         self.fps = fps
         self.state = {}
         self.out = {}
+        self.back = {}
+
+    def prepare_backward(self, wi, prof, dw, dh, cancel=None, log=lambda s: None):
+        for k, r in enumerate(self.regions):
+            if r.get("track", True) and r.get("seed", r["t0"]) - r["t0"] > 0.05:
+                log(f"Śledzenie wstecz obszaru {k + 1}…")
+                self.back[k] = track_backward(r, wi, prof, dw, dh, self.fps, cancel, log)
 
     def step(self, t, frame, dets):
         if not self.regions:
             return
         ts = t / self.fps
-        H, W = frame.shape[:2]
         for k, r in enumerate(self.regions):
             t1 = r.get("t1") or 1e12
-            if ts + 1e-6 < r["t0"] or ts > t1:
+            seed = r.get("seed", r["t0"]) if r.get("track", True) else r["t0"]
+            if ts + 1e-6 < seed or ts > t1:
                 self.state.pop(k, None)
                 continue
             box = (r["x"], r["y"], r["w"], r["h"])
             if r.get("track", True):
                 st = self.state.get(k)
                 if st is None:
-                    trk = _make_tracker()
-                    if trk is not None:
-                        try:
-                            trk.init(np.ascontiguousarray(frame), tuple(int(v) for v in
-                                     (box[0] * W, box[1] * H, max(4, box[2] * W), max(4, box[3] * H))))
-                        except Exception:
-                            trk = None
-                    st = self.state[k] = {"trk": trk, "box": box, "n": 0}
+                    st = self.state[k] = ObjectFollower(frame, box, self.fps)
+                    box = st.box
+                elif st is False:
+                    continue
                 else:
-                    st["n"] += 1
-                    if st["trk"] is not None:
-                        try:
-                            ok, bb = st["trk"].update(np.ascontiguousarray(frame))
-                        except Exception:
-                            ok, bb = False, None
-                        if ok:
-                            st["box"] = (bb[0] / W, bb[1] / H, bb[2] / W, bb[3] / H)
-                    # podepnij do wykrytej twarzy, jeśli pokrywa się z polem
-                    bx = st["box"]
-                    best, bi = 0.3, None
-                    for d in dets:
-                        iou = _iou((bx[0], bx[1], bx[0] + bx[2], bx[1] + bx[3]), d[:4])
-                        if iou > best:
-                            best, bi = iou, d
-                    if bi is not None:
-                        st["box"] = (bi[0], bi[1], bi[2] - bi[0], bi[3] - bi[1])
-                        if st["n"] % 10 == 0 and st["trk"] is not None:
-                            try:
-                                st["trk"] = _make_tracker()
-                                st["trk"].init(np.ascontiguousarray(frame), tuple(int(v) for v in (
-                                    st["box"][0] * W, st["box"][1] * H, max(4, st["box"][2] * W),
-                                    max(4, st["box"][3] * H))))
-                            except Exception:
-                                pass
-                box = st["box"]
+                    box = st.step(frame, dets)
+                    if box is None:
+                        self.state[k] = False
+                        continue
             self.out.setdefault(k, []).append((t, box[0] + box[2] / 2, box[1] + box[3] / 2, box[2], box[3]))
 
     def add_to(self, tracks):
+        for k, back in self.back.items():
+            rows = self.out.setdefault(k, [])
+            rows += [(t, b[0] + b[2] / 2, b[1] + b[3] / 2, b[2], b[3]) for t, b in back.items()]
         for k, rows in self.out.items():
             if not rows:
                 continue
-            a = np.array(rows, dtype=np.float64)
+            a = np.array(sorted(rows), dtype=np.float64)
             if len(a) >= 5:
                 kern = np.ones(5) / 5
                 for c in (1, 2, 3, 4):
@@ -1029,6 +1254,38 @@ class ManualTracker:
                 t = int(t)
                 if 0 <= t < len(tracks):
                     tracks[t].append((cx, cy, w * 1.1, h * 1.1))
+
+
+# ---------------------------------------------------------------- raport miejsc do sprawdzenia
+def make_report(dets, tracks, fps, thresh):
+    """Szuka miejsc, gdzie wykrywanie było niepewne: słabe wykrycia, małe twarze, twarz zgubiona na chwilę."""
+    marks = []
+    for t, D in enumerate(dets):
+        for d in D:
+            w = d[2] - d[0]
+            if d[4] < thresh + 0.1:
+                marks.append((t, "niepewna twarz (bokiem, zasłonięta albo nieostra)"))
+            elif w < 0.022:
+                marks.append((t, "bardzo mała, daleka twarz"))
+    # twarz rozmyta (ze śledzenia), ale na tej klatce niewykryta przez dłuższą chwilę
+    miss = 0
+    for t in range(len(tracks)):
+        if len(tracks[t]) > len(dets[t]):
+            miss += 1
+            if miss == int(fps * 0.5):
+                marks.append((t, "twarz na chwilę zgubiona – pole prowadzone ze śledzenia"))
+        else:
+            miss = 0
+    marks.sort()
+    out = []
+    for t, why in marks:
+        ts = t / fps
+        if out and ts - out[-1][0] < 2.0:
+            if why not in out[-1][1]:
+                out[-1] = (out[-1][0], out[-1][1] + "; " + why)
+            continue
+        out.append((ts, why))
+    return out[:40]
 
 
 def preview_effect(rgb, faces, blur):
@@ -1077,7 +1334,7 @@ def unique_path(p):
 
 
 def convert(info, prof, out_path, blur=None, progress=lambda ph, f: None, cancel=threading.Event(),
-            detector=None, log=lambda s: None):
+            detector=None, log=lambda s: None, report=None):
     """Konwertuje plik. Przy rozmywaniu: 1) analiza i śledzenie twarzy, 2) kodowanie z maską."""
     tmp = out_path + ".czesciowy" + os.path.splitext(out_path)[1]
     procs = []
@@ -1112,6 +1369,8 @@ def convert(info, prof, out_path, blur=None, progress=lambda ph, f: None, cancel
             manual = ManualTracker(blur.get("manual"), fps)
             if manual.regions:
                 log(f"Ręcznie zaznaczonych obszarów: {len(manual.regions)}")
+                progress("analiza", 0.0)
+                manual.prepare_backward(info, prof, dw, dh, cancel, log)
             expected = max(1, int(info["duration"] * fps))
             dets = []
             while True:
@@ -1136,6 +1395,8 @@ def convert(info, prof, out_path, blur=None, progress=lambda ph, f: None, cancel
             n_faces = sum(len(d) for d in dets)
             log(f"Klatek: {len(dets)}, wykryć twarzy: {n_faces}")
             tracks = build_tracks(dets, fps, thresh)
+            if report is not None:
+                report[:] = make_report(dets, tracks, fps, thresh)
             manual.add_to(tracks)
             progress("analiza", 1.0)
 
@@ -1212,7 +1473,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QSplitter, QV
                                QPlainTextEdit, QToolButton)
 
 APP_NAME = "Konwerter filmów"
-VERSION = "1.5"
+VERSION = "1.6"
 GITHUB_REPO = "bari12pl/KonwerterFilmow"
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "KonwerterFilmow")
 CFG_FILE = os.path.join(CFG_DIR, "ustawienia.json")
@@ -1356,6 +1617,7 @@ class Job:
         self.start, self.end = 0.0, 0.0     # przycięcie (0 = bez)
         self.parts = None                   # przy łączeniu: lista (ścieżka, info, początek, koniec)
         self.merge_name = ""
+        self.report = []
         self.state = "czeka"       # czeka / pracuje / gotowe / błąd / przerwane
         self.status = "Czeka"
         self.out = ""
@@ -1434,13 +1696,36 @@ class Worker(QThread):
                     self.job_progress.emit(row, phase, total, txt)
 
                 try:
+                    if job.prof.get("codec") == "av1" and job.prof.get("container") == "mov":
+                        job.prof["container"] = "mp4"          # AV1 nie pasuje do MOV
                     out = self.out_path(job)
                     det = None
                     if job.blur.get("enabled") and job.prof["codec"] != "copy":
                         self.job_progress.emit(row, "analiza", 0.0, "Wczytywanie wykrywacza twarzy…")
                         det = self.holder.get()
-                    convert(job.work(), dict(job.prof, _keep_date=self.out_cfg.get("keep_date", False)), out, job.blur, prog,
-                            self.cancel, det, self.log.emit)
+                    wi = job.work()
+                    prof = dict(job.prof, _keep_date=self.out_cfg.get("keep_date", False))
+                    limit = int(prof.get("limit_mb") or 0) * 1_000_000
+                    if limit and prof["codec"] != "copy":
+                        self.job_progress.emit(row, "analiza", 0.0, f"Dobieram jakość, żeby zmieścić się w {limit // 1_000_000} MB…")
+                        fp = fit_to_size(wi, prof, limit, self.cancel, self.log.emit,
+                                         lambda f: self.job_progress.emit(row, "analiza", 0.0,
+                                                                          f"Dobieram jakość pod limit {f * 100:.0f}%…"))
+                        if self.cancel.is_set():
+                            raise Cancelled()
+                        if fp:
+                            prof = fp
+                            self.log.emit(f"Limit {limit // 1_000_000} MB: jakość {prof['quality']}, "
+                                          f"rozdzielczość {RESOLUTIONS.get(prof['resolution'], prof['resolution'])}")
+                    rep = []
+                    convert(wi, prof, out, job.blur, prog, self.cancel, det, self.log.emit, rep)
+                    if limit and prof["codec"] != "copy" and os.path.getsize(out) > limit:
+                        self.log.emit(f"Plik wyszedł {fmt_size(os.path.getsize(out))} – więcej niż limit, robię jeszcze raz z niższą jakością.")
+                        os.remove(out)
+                        prof = dict(prof, quality=min(51, int(prof["quality"]) + 3))
+                        rep = []
+                        convert(wi, prof, out, job.blur, prog, self.cancel, det, self.log.emit, rep)
+                    job.report = rep
                     job.out = out
                     self.job_done.emit(row, True, out)
                 except Cancelled:
@@ -1549,17 +1834,18 @@ class RegionDialog(QDialog):
             w.setRange(0, dur)
             w.setDecimals(1)
             w.setSuffix(" s")
-        self.t0.setValue(t)
+        self.t0.setValue(0.0)
         self.t1.setValue(dur)
-        self.track = QCheckBox("Śledź ruch (twarz albo przedmiot się przesuwa)")
+        self.track = QCheckBox("Śledź ruch – w przód i wstecz od tej klatki")
         self.track.setChecked(True)
         g.addWidget(QLabel("Rozmywaj od:"), 0, 0)
         g.addWidget(self.t0, 0, 1)
         g.addWidget(QLabel("do:"), 1, 0)
         g.addWidget(self.t1, 1, 1)
         g.addWidget(self.track, 2, 0, 1, 2)
-        hint = QLabel("Zaznaczaj na klatce, od której ma się zaczynać rozmycie.\n"
-                      "Bez śledzenia rozmyte będzie zawsze to samo miejsce kadru.")
+        hint = QLabel(f"Zaznaczono w chwili {tfmt(t)}. Program poprowadzi pole za tą rzeczą do przodu i wstecz,\n"
+                      "a gdy ją zgubi (np. kot schowa się za meblem), spróbuje ją odnaleźć.\n"
+                      "Bez śledzenia rozmyte będzie zawsze to samo miejsce kadru w podanym czasie.")
         hint.setStyleSheet("color:#9aa4ae;")
         g.addWidget(hint, 3, 0, 1, 2)
         b = QHBoxLayout()
@@ -1573,10 +1859,13 @@ class RegionDialog(QDialog):
 
 
 class PreviewDialog(QDialog):
-    def __init__(self, parent, job, holder):
+    clip_done = Signal(str, str)
+
+    def __init__(self, parent, job, holder, start=None):
         super().__init__(parent)
         self.job, self.holder = job, holder
         self.wi = job.work()
+        self.clip_done.connect(self.on_clip)
         self.setWindowTitle("Podgląd rozmywania – " + job.title())
         self.resize(1200, 800)
         root = QHBoxLayout(self)
@@ -1588,12 +1877,16 @@ class PreviewDialog(QDialog):
         row = QHBoxLayout()
         self.slider = QSlider(Qt.Horizontal)
         self.slider.setRange(0, max(1, int(self.wi["duration"] * 10)))
-        self.slider.setValue(self.slider.maximum() // 3)
+        self.slider.setValue(int(start * 10) if start is not None else self.slider.maximum() // 3)
         self.tlabel = QLabel()
         self.boxes = QCheckBox("Pokaż ramki")
+        self.b_clip = QPushButton("▶ Sprawdź 10 s w ruchu")
+        self.b_clip.setToolTip("Przerabia 10 sekund od tego miejsca z prawdziwym śledzeniem twarzy i od razu je odtwarza")
+        self.b_clip.clicked.connect(self.make_clip)
         row.addWidget(self.slider, 1)
         row.addWidget(self.tlabel)
         row.addWidget(self.boxes)
+        row.addWidget(self.b_clip)
         lay.addLayout(row)
         self.info = QLabel()
         self.info.setWordWrap(True)
@@ -1630,11 +1923,74 @@ class PreviewDialog(QDialog):
     def regions(self):
         return self.job.blur.setdefault("manual", [])
 
+    def make_clip(self):
+        import tempfile
+        t = self.slider.value() / 10
+        L = min(10.0, max(1.0, self.wi["duration"] - t))
+        sub = work_info(sub_sources(self.wi, t, L))
+        sub["width"], sub["height"], sub["fps"] = self.wi["width"], self.wi["height"], self.wi["fps"]
+        prof = dict(self.job.prof, speed="veryfast", audio="aac128", container="mp4", limit_mb=0)
+        if prof["codec"] == "copy":
+            prof["codec"] = "h264"
+        if prof.get("resolution", "orig") in ("orig", "3840", "2560"):
+            prof["resolution"] = "1920"
+        blur = dict(self.job.blur, enabled=True)
+        man = []
+        for r in self.regions():
+            r2 = dict(r)
+            for k in ("t0", "seed"):
+                if k in r2:
+                    r2[k] = max(0.0, r2[k] - t)
+            if r2.get("t1"):
+                r2["t1"] = r2["t1"] - t
+                if r2["t1"] <= 0:
+                    continue
+            if r.get("t0", 0) > t + L:
+                continue
+            man.append(r2)
+        blur["manual"] = man
+        out = os.path.join(tempfile.gettempdir(), f"Konwerter_proba_{int(time.time())}.mp4")
+        self.clip_cancel = threading.Event()
+        self.pd = QProgressDialog("Przerabiam 10 sekund z rozmywaniem…", "Anuluj", 0, 100, self)
+        self.pd.setWindowModality(Qt.WindowModal)
+        self.pd.setMinimumDuration(0)
+        self.pd.canceled.connect(self.clip_cancel.set)
+        self.pd.show()
+        self.clip_prog = 0
+
+        def prog(ph, f):
+            self.clip_prog = int((0.5 * f if ph == "analiza" else 0.5 + 0.5 * f) * 100)
+
+        def work():
+            try:
+                convert(sub, prof, out, blur, prog, self.clip_cancel, self.holder.get())
+                self.clip_done.emit(out, "")
+            except Cancelled:
+                self.clip_done.emit("", "")
+            except Exception as e:
+                self.clip_done.emit("", str(e))
+        self.clip_timer = QTimer(self, interval=300)
+        self.clip_timer.timeout.connect(lambda: self.pd.setValue(min(99, self.clip_prog)))
+        self.clip_timer.start()
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_clip(self, path, err):
+        self.clip_timer.stop()
+        self.pd.close()
+        if err:
+            QMessageBox.warning(self, APP_NAME, "Nie udało się zrobić próbki:\n" + err)
+        elif path:
+            if os.name == "nt":
+                os.startfile(path)
+            else:
+                QMessageBox.information(self, APP_NAME, "Próbka zapisana:\n" + path)
+
     def fill_list(self):
         self.lst.clear()
         for r in self.regions():
             end = tfmt(r["t1"]) if r.get("t1") else "koniec"
-            self.lst.addItem(f"{tfmt(r['t0'])} – {end}   " + ("śledzony" if r.get("track", True) else "stały"))
+            self.lst.addItem(f"{tfmt(r['t0'])} – {end}   " + (f"śledzony (zaznaczony w {tfmt(r.get('seed', r['t0']))})"
+                                                               if r.get("track", True) else "stały"))
 
     def add_region(self, x, y, w, h):
         t = self.slider.value() / 10
@@ -1642,7 +1998,8 @@ class PreviewDialog(QDialog):
         if d.exec() != QDialog.Accepted:
             return
         t1 = d.t1.value()
-        self.regions().append(dict(t0=d.t0.value(), t1=0 if t1 >= self.wi["duration"] - 0.05 else t1,
+        t0 = min(d.t0.value(), t)
+        self.regions().append(dict(t0=t0, seed=t, t1=0 if t1 >= self.wi["duration"] - 0.05 else max(t1, t),
                                    x=x, y=y, w=w, h=h, track=d.track.isChecked()))
         if not self.job.blur.get("enabled"):
             self.job.blur["enabled"] = True
@@ -1658,7 +2015,7 @@ class PreviewDialog(QDialog):
 
     def goto_region(self, item):
         r = self.regions()[self.lst.row(item)]
-        self.slider.setValue(int(r["t0"] * 10))
+        self.slider.setValue(int(r.get("seed", r["t0"]) * 10))
 
     def render(self):
         t = self.slider.value() / 10
@@ -1678,7 +2035,8 @@ class PreviewDialog(QDialog):
             d = detect_frame(det, det_in, j.blur["accuracy"], thresh)
             faces = [((x1 + x2) / 2 / dw, (y1 + y2) / 2 / dh, (x2 - x1) / dw, (y2 - y1) / dh)
                      for x1, y1, x2, y2, s in d]
-            man = [r for r in self.regions() if r["t0"] - 0.05 <= t <= (r.get("t1") or 1e12)]
+            man = [r for r in self.regions() if abs(r.get("seed", r["t0"]) - t) < 0.15 or
+                   (not r.get("track", True) and r["t0"] - 0.05 <= t <= (r.get("t1") or 1e12))]
             mfaces = [(r["x"] + r["w"] / 2, r["y"] + r["h"] / 2, r["w"] * 1.1, r["h"] * 1.1) for r in man]
             show = frame
             if show.shape[1] > 1600:
@@ -1698,8 +2056,8 @@ class PreviewDialog(QDialog):
             note = det.note + "   •   " if det.note else ""
             self.info.setText(f"Twarzy na tej klatce: {len(faces)}" + (f" + ręcznie: {len(man)}" if man else "") +
                               f"   •   wykrywanie: {det.device}   •   {note}"
-                              "Ramki: zielone – wykryte, żółte – zaznaczone ręcznie. Ręczne obszary śledzone "
-                              "pokazane są tu w miejscu zaznaczenia; w filmie przesuwają się razem z twarzą.")
+                              "Ramki: zielone – wykryte, żółte – zaznaczone ręcznie (śledzone widać na klatce, na której je "
+                              "zaznaczono; ich ruch sprawdzisz przyciskiem „Sprawdź 10 s w ruchu”).")
         except Exception as e:
             self.pic.setText("Błąd podglądu:\n" + str(e))
         finally:
@@ -2042,6 +2400,35 @@ class MainWindow(QMainWindow):
                 r += 1
                 g.addWidget(self.q_label, r, 1)
                 r += 1
+        self.wind = QCheckBox("Usuń szum wiatru")
+        self.loud = QCheckBox("Wyrównaj głośność")
+        self.wind.setToolTip("Wycina dudnienie wiatru i szum – przydatne przy nagraniach w górach")
+        self.loud.setToolTip("Ciche i głośne filmy będą grały podobnie głośno")
+        al = QHBoxLayout()
+        al.addWidget(self.wind)
+        al.addWidget(self.loud)
+        al.addStretch(1)
+        g.addWidget(QLabel("Poprawa dźwięku"), r, 0)
+        g.addLayout(al, r, 1)
+        r += 1
+        from PySide6.QtWidgets import QSpinBox
+        self.limit_on = QCheckBox("Plik nie większy niż")
+        self.limit_mb = QSpinBox()
+        self.limit_mb.setRange(1, 1000000)
+        self.limit_mb.setValue(100)
+        self.limit_mb.setSuffix(" MB")
+        self.limit_mb.setToolTip("Np. 16 MB – WhatsApp, 25 MB – e-mail, 100 MB, 2000 MB. Program sam dobierze jakość, "
+                                 "a jeśli trzeba, zmniejszy rozdzielczość.")
+        ll2 = QHBoxLayout()
+        ll2.addWidget(self.limit_on)
+        ll2.addWidget(self.limit_mb)
+        ll2.addStretch(1)
+        g.addWidget(QLabel("Rozmiar"), r, 0)
+        g.addLayout(ll2, r, 1)
+        r += 1
+        for w in (self.wind, self.loud, self.limit_on):
+            w.toggled.connect(lambda _, w=w: self.field_changed({self.wind: "wind", self.loud: "loud"}.get(w, "limit_mb")))
+        self.limit_mb.valueChanged.connect(lambda _: self.field_changed("limit_mb") if self.limit_on.isChecked() else None)
         self.est = QLabel()
         self.est.setWordWrap(True)
         self.est.setStyleSheet("background:#2a3038;padding:6px;border-radius:4px;")
@@ -2172,7 +2559,8 @@ class MainWindow(QMainWindow):
 
     def match_profile(self, prof):
         for name, p in self.all_profiles().items():
-            if all(p.get(k) == prof.get(k) for k in PROFILE_KEYS):
+            if all(p.get(k) == prof.get(k) for k in PROFILE_KEYS) and \
+                    all(bool(p.get(k)) == bool(prof.get(k)) for k in ("wind", "loud", "limit_mb")):
                 return name
         return None
 
@@ -2187,7 +2575,18 @@ class MainWindow(QMainWindow):
         """Ustawienia z panelu (dla nowych plików, gdy nic nie jest zaznaczone)."""
         prof = {k: self.fields[k].currentData() for k in self.fields}
         prof["quality"] = self.q_slider.value()
+        prof["wind"] = self.wind.isChecked()
+        prof["loud"] = self.loud.isChecked()
+        prof["limit_mb"] = self.limit_mb.value() if self.limit_on.isChecked() else 0
         return prof
+
+    def _set_extra(self, prof):
+        self.wind.setChecked(bool(prof.get("wind")))
+        self.loud.setChecked(bool(prof.get("loud")))
+        lim = int(prof.get("limit_mb") or 0)
+        self.limit_on.setChecked(lim > 0)
+        if lim:
+            self.limit_mb.setValue(lim)
 
     def show_settings(self):
         """Wypełnia panel ustawieniami pierwszego zaznaczonego filmu (albo domyślnymi)."""
@@ -2210,6 +2609,7 @@ class MainWindow(QMainWindow):
             i = cb.findData(prof.get(k))
             cb.setCurrentIndex(max(0, i))
         self.q_slider.setValue(int(prof.get("quality", 20)))
+        self._set_extra(prof)
         key = {"Z oryginalnego pliku": "__plik__", "Własne ustawienia": "__wlasny__"}.get(name, name)
         i = self.prof_combo.findData(key)
         self.prof_combo.setCurrentIndex(max(0, i if i >= 0 else self.prof_combo.findData("__wlasny__")))
@@ -2232,7 +2632,9 @@ class MainWindow(QMainWindow):
         copy = self.fields["codec"].currentData() == "copy"
         for k in ("encoder", "speed", "resolution", "fps", "depth", "crop"):
             self.fields[k].setEnabled(not copy)
-        self.q_slider.setEnabled(not copy)
+        self.q_slider.setEnabled(not copy and not self.limit_on.isChecked())
+        self.limit_on.setEnabled(not copy)
+        self.limit_mb.setEnabled(not copy and self.limit_on.isChecked())
         self.fields["depth"].setEnabled(not copy and self.fields["codec"].currentData() != "h264")
         self.fields["speed"].setEnabled(not copy and self.fields["encoder"].currentData() == "cpu")
         on = self.blur_on.isChecked() and not copy
@@ -2272,6 +2674,11 @@ class MainWindow(QMainWindow):
                 all_exact = False
         head = "Szacunek dla " + (f"{len(jobs)} filmów" if len(jobs) > 1 else "tego filmu") + \
             f"  (oryginał: {fmt_size(src)}):<br>"
+        lims = [int(j.prof.get("limit_mb") or 0) for j in jobs if j.prof["codec"] != "copy"]
+        if lims and all(lims):
+            self.est.setText(head + f"<b>Plik: najwyżej {sum(lims)} MB</b> – jakość zostanie dobrana automatycznie "
+                             "przed startem (chwilę to potrwa).")
+            return
         if all_exact:
             txt = (f"<b>Plik: ok. {fmt_size(exact)}</b> ({exact / max(1, src) * 100:.0f}% oryginału)<br>"
                    f"<b>Czas: ok. {fmt_time(t_sum)}</b>")
@@ -2331,6 +2738,8 @@ class MainWindow(QMainWindow):
         a2 = m.addAction("Zrób ponownie")
         a2.setEnabled(j.state in ("gotowe", "błąd", "przerwane"))
         m.addSeparator()
+        a5 = m.addAction(f"Miejsca do sprawdzenia ({len(j.report)})")
+        a5.setEnabled(bool(j.report))
         a3 = m.addAction("Pokaż w folderze")
         a4 = m.addAction("Usuń z listy")
         act = m.exec(self.table.viewport().mapToGlobal(pos))
@@ -2343,6 +2752,33 @@ class MainWindow(QMainWindow):
             self.open_result(r, 0)
         elif act == a4:
             self.remove_selected()
+        elif act == a5:
+            self.show_report(j)
+
+    def show_report(self, j):
+        from PySide6.QtWidgets import QListWidget
+        d = QDialog(self)
+        d.setWindowTitle("Miejsca do sprawdzenia – " + j.title())
+        d.resize(700, 460)
+        l = QVBoxLayout(d)
+        lab = QLabel("W tych miejscach program nie był pewny twarzy. Kliknij dwa razy, żeby otworzyć podgląd w tym "
+                     "miejscu. Jeśli jakaś twarz jest odkryta – zaznacz ją myszką i zrób film jeszcze raz.")
+        lab.setWordWrap(True)
+        l.addWidget(lab)
+        lst = QListWidget()
+        for t, why in j.report:
+            lst.addItem(f"{tfmt(t)}   {why}")
+        l.addWidget(lst, 1)
+
+        def open_at(item):
+            t = j.report[lst.row(item)][0]
+            PreviewDialog(self, j, self.holder, start=t).exec()
+            self.update_row(self.jobs.index(j))
+        lst.itemDoubleClicked.connect(open_at)
+        b = QPushButton("Zamknij")
+        b.clicked.connect(d.accept)
+        l.addWidget(b)
+        d.exec()
 
     def duplicate(self, j):
         import copy
@@ -2393,6 +2829,7 @@ class MainWindow(QMainWindow):
         for k, cb in self.fields.items():
             cb.setCurrentIndex(max(0, cb.findData(prof.get(k))))
         self.q_slider.setValue(int(prof.get("quality", 20)))
+        self._set_extra(prof)
         self.loading = False
         self.refresh_labels()
 
@@ -2729,6 +3166,8 @@ class MainWindow(QMainWindow):
         if ok:
             size = os.path.getsize(msg) / 1e9 if os.path.exists(msg) else 0
             j.state, j.status, j.out = "gotowe", f"✔ Gotowe – {os.path.basename(msg)} ({size:.2f} GB)", msg
+            if j.report:
+                j.status += f" – {len(j.report)} miejsc do sprawdzenia (prawy przycisk)"
         elif msg == "Przerwano":
             j.state, j.status = "przerwane", "Przerwano"
         else:
