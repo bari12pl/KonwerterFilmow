@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Konwerter filmów – konwersja z profilami jakości i automatyczne rozmywanie twarzy."""
-import os, re, sys, json, math, time, shutil, subprocess, threading
+import os, re, sys, json, math, time, shutil, subprocess, threading, zlib
 import numpy as np
 try:
     import cv2
@@ -137,7 +137,9 @@ BUILTIN_PROFILES = {
                                        audio="aac320", container="mp4"),
 }
 
-BLUR_DEFAULTS = dict(enabled=False, effect="blur", strength=2, accuracy=1, sensitivity=50, margin=35)
+BG_STRENGTHS = ["Lekkie (jak tryb portretowy)", "Średnie", "Mocne – tła nie da się rozpoznać"]
+BG_L = (420, 200, 90)
+BLUR_DEFAULTS = dict(enabled=False, background=False, bg_strength=1, effect="blur", strength=2, accuracy=1, sensitivity=50, margin=35)
 EFFECTS = {"blur": "Rozmycie", "mosaic": "Mozaika (piksele)", "black": "Czarna plama"}
 STRENGTHS = ["Słabe", "Średnie", "Mocne", "Bardzo mocne"]
 ACCURACY = ["Szybkie", "Dokładne (polecane)", "Maksymalne – małe, dalekie twarze"]
@@ -340,6 +342,59 @@ class FaceDetector:
         b = np.concatenate(boxes)
         s = np.concatenate(scores)
         return nms(np.hstack([b, s[:, None]]), 0.4)
+
+
+class PersonMatter:
+    """Robust Video Matting – oddziela ludzi od tła, klatka po klatce (pamięta poprzednie klatki,
+    więc krawędzie nie migoczą). Zwraca maskę: 255 = człowiek, 0 = tło."""
+
+    def __init__(self, use_gpu=True):
+        import onnxruntime as ort
+        self.ort = ort
+        self.path = res_path("tlo.onnx") or res_path("rvm.onnx")
+        if not self.path:
+            raise RuntimeError("Brak pliku modelu tła (tlo.onnx).")
+        avail = ort.get_available_providers()
+        self.gpu = [p for p in ("DmlExecutionProvider", "CUDAExecutionProvider") if use_gpu and p in avail]
+        self.sess = None
+        self.device = "procesor"
+        self.reset()
+
+    def reset(self):
+        self.rec = [np.zeros((1, 1, 1, 1), np.float32)] * 4
+
+    def _make(self, cpu=False):
+        so = self.ort.SessionOptions()
+        so.log_severity_level = 3
+        if self.gpu and not cpu:
+            try:
+                self.sess = self.ort.InferenceSession(self.path, so, providers=self.gpu + ["CPUExecutionProvider"])
+                self.device = "karta graficzna"
+                return
+            except Exception:
+                pass
+        self.sess = self.ort.InferenceSession(self.path, so, providers=["CPUExecutionProvider"])
+        self.device = "procesor"
+
+    def alpha(self, rgb):
+        if self.sess is None:
+            self._make()
+        h, w = rgb.shape[:2]
+        src = (rgb.astype(np.float32) / 255.0).transpose(2, 0, 1)[None]
+        ratio = np.array([min(1.0, 400.0 / max(w, h))], np.float32)
+        feed = {"src": src, "r1i": self.rec[0], "r2i": self.rec[1], "r3i": self.rec[2], "r4i": self.rec[3],
+                "downsample_ratio": ratio}
+        try:
+            out = self.sess.run(["pha", "r1o", "r2o", "r3o", "r4o"], feed)
+        except Exception:
+            if self.device == "procesor":
+                raise
+            self._make(cpu=True)
+            self.reset()
+            feed.update({"r1i": self.rec[0], "r2i": self.rec[1], "r3i": self.rec[2], "r4i": self.rec[3]})
+            out = self.sess.run(["pha", "r1o", "r2o", "r3o", "r4o"], feed)
+        self.rec = out[1:]
+        return (np.clip(out[0][0, 0], 0, 1) * 255).astype(np.uint8)
 
 
 def nms(dets, thr):
@@ -823,7 +878,25 @@ def build_encode_cmd(info, prof, out_path, blur=None, mask_wh=None, log=lambda s
     af_simple = ["-af", af] if (af and not alab) else []
     pre = pre_filters(info, prof, crop, W, H, fps, bool(blur))
     pix = out_pix_fmt(prof, depth)
-    if blur:
+    if blur and blur.get("background"):
+        mw, mh = mask_wh
+        work = "yuv444p10le" if depth == 10 else "yuv444p"
+        gray = "gray10le" if depth == 10 else "gray"
+        ff += ["-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{mw}x{mh * 2}", "-framerate", f"{fps:.6f}",
+               "-i", "pipe:0"]
+        L = BG_L[int(blur.get("bg_strength", 1))]
+        bw_, bh_ = max(16, L), max(16, int(round(L * H / W)))
+        mp = f"mergeplanes=map0s=0:map0p=0:map1s=0:map1p=0:map2s=0:map2p=0:format={work}"
+        chain = ",".join(pre + [f"format={work}", "split=3[a][b][c]"])
+        fc = (f"{prefix}{vlab}{chain};"
+              f"[b]{blur_branch(blur['effect'], blur['strength'], W, H, work)}[bl];"
+              f"[c]scale={bw_}:{bh_}:flags=area,gblur=sigma=2:steps=2,scale={W}:{H}:flags=bicubic[bg];"
+              f"[{n}:v]split[m1][m2];"
+              f"[m1]crop={mw}:{mh}:0:0,scale={W}:{H}:flags=bicubic,format={gray},{mp}[mf];"
+              f"[m2]crop={mw}:{mh}:0:{mh},scale={W}:{H}:flags=bicubic,format={gray},{mp}[mb];"
+              f"[a][bg][mb]maskedmerge[x];[x][bl][mf]maskedmerge,format={pix}[v]")
+        cmd = ff + ["-filter_complex", fc, "-map", "[v]"] + amap
+    elif blur:
         mw, mh = mask_wh
         work = "yuv444p10le" if depth == 10 else "yuv444p"
         gray = "gray10le" if depth == 10 else "gray"
@@ -1288,6 +1361,27 @@ def make_report(dets, tracks, fps, thresh):
     return out[:40]
 
 
+def blur_any(b):
+    return bool(b and (b.get("enabled") or b.get("background")))
+
+
+def blur_suffix(b):
+    if b.get("enabled") and b.get("background"):
+        return "_bez_twarzy_i_tla"
+    return "_bez_twarzy" if b.get("enabled") else "_rozmyte_tlo"
+
+
+def preview_background(rgb, alpha, blur):
+    """Rozmyte tło na klatce podglądu (alpha: 255 = człowiek)."""
+    h, w = rgb.shape[:2]
+    L = BG_L[int(blur.get("bg_strength", 1))]
+    small = cv2.resize(rgb, (max(16, L), max(16, int(round(L * h / w)))), interpolation=cv2.INTER_AREA)
+    bg = cv2.resize(cv2.GaussianBlur(small, (0, 0), 2.8), (w, h), interpolation=cv2.INTER_CUBIC)
+    a = cv2.resize(cv2.GaussianBlur(cv2.dilate(alpha, np.ones((3, 3), np.uint8)), (0, 0), 1.2), (w, h))
+    a = a.astype(np.float32)[..., None] / 255.0
+    return (rgb * a + bg * (1 - a)).astype(np.uint8)
+
+
 def preview_effect(rgb, faces, blur):
     """Przybliżony wygląd efektu na klatce podglądu."""
     h, w = rgb.shape[:2]
@@ -1349,18 +1443,30 @@ def convert(info, prof, out_path, blur=None, progress=lambda ph, f: None, cancel
             raise Cancelled()
 
     try:
-        blur = blur if blur and blur.get("enabled") and prof["codec"] != "copy" else None
+        blur = blur if blur and (blur.get("enabled") or blur.get("background")) and prof["codec"] != "copy" else None
+        faces_on = bool(blur and blur.get("enabled"))
+        bg_on = bool(blur and blur.get("background"))
         tracks = None
+        bgstore = None
         if blur:
             # ---- przebieg 1: wykrywanie twarzy na każdej klatce
             crop, W, H = plan_geometry(info, prof)
             fps = out_fps(info, prof)
             dw, dh = detection_size(W, H, blur["accuracy"])
             thresh = 0.62 - blur["sensitivity"] / 100 * 0.4         # czułość 0..100 -> próg 0.62..0.22
-            det = detector or FaceDetector()
-            log(f"Wykrywanie twarzy: {det.device}, obraz {dw}×{dh}")
-            if det.note:
-                log(det.note)
+            det = (detector or FaceDetector()) if faces_on else None
+            if det:
+                log(f"Wykrywanie twarzy: {det.device}, obraz {dw}×{dh}")
+                if det.note:
+                    log(det.note)
+            matter = None
+            if bg_on:
+                import tempfile
+                matter = PersonMatter()
+                matter.reset()
+                aw = min(640, dw)
+                ah = max(16, int(round(aw * dh / dw / 2)) * 2)
+                bgstore = {"f": tempfile.TemporaryFile(), "idx": [], "w": aw, "h": ah}
             cmd = build_analysis_cmd(info, prof, dw, dh)
             p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  creationflags=NO_WINDOW, bufsize=dw * dh * 3)
@@ -1379,7 +1485,14 @@ def convert(info, prof, out_path, blur=None, progress=lambda ph, f: None, cancel
                 if not buf or len(buf) < fsz:
                     break
                 fr = np.frombuffer(buf, np.uint8).reshape(dh, dw, 3)
-                d = detect_frame(det, fr, blur["accuracy"], thresh)
+                if matter is not None:
+                    al = matter.alpha(cv2.resize(fr, (bgstore["w"], bgstore["h"]), interpolation=cv2.INTER_AREA))
+                    z = zlib.compress(al.tobytes(), 1)
+                    bgstore["idx"].append((bgstore["f"].tell(), len(z)))
+                    bgstore["f"].write(z)
+                    if len(dets) == 0:
+                        log(f"Oddzielanie ludzi od tła: {matter.device}")
+                d = detect_frame(det, fr, blur["accuracy"], thresh) if det else np.zeros((0, 5), np.float32)
                 if len(d):
                     d = d.copy()
                     d[:, [0, 2]] /= dw
@@ -1394,8 +1507,8 @@ def convert(info, prof, out_path, blur=None, progress=lambda ph, f: None, cancel
                 raise RuntimeError("Nie udało się odczytać klatek filmu.\n" + err)
             n_faces = sum(len(d) for d in dets)
             log(f"Klatek: {len(dets)}, wykryć twarzy: {n_faces}")
-            tracks = build_tracks(dets, fps, thresh)
-            if report is not None:
+            tracks = build_tracks(dets, fps, thresh) if faces_on else [[] for _ in dets]
+            if report is not None and faces_on:
                 report[:] = make_report(dets, tracks, fps, thresh)
             manual.add_to(tracks)
             progress("analiza", 1.0)
@@ -1419,6 +1532,15 @@ def convert(info, prof, out_path, blur=None, progress=lambda ph, f: None, cancel
                 for i, faces in enumerate(tracks):
                     check()
                     p.stdin.write(draw_mask(faces, mw, mh, blur["margin"]).tobytes())
+                    if bgstore is not None:
+                        off, ln = bgstore["idx"][min(i, len(bgstore["idx"]) - 1)]
+                        bgstore["f"].seek(off)
+                        al = np.frombuffer(zlib.decompress(bgstore["f"].read(ln)), np.uint8).reshape(
+                            bgstore["h"], bgstore["w"])
+                        # tło = odwrotność ludzi; lekko poszerzona sylwetka, żeby krawędź tła nie wchodziła na osobę
+                        al = cv2.dilate(al, np.ones((3, 3), np.uint8))
+                        al = cv2.GaussianBlur(al, (0, 0), 1.2)
+                        p.stdin.write((255 - cv2.resize(al, (mw, mh), interpolation=cv2.INTER_LINEAR)).tobytes())
                     if i % 5 == 0:
                         progress("kodowanie", i / total)
             except (BrokenPipeError, OSError):
@@ -1454,6 +1576,11 @@ def convert(info, prof, out_path, blur=None, progress=lambda ph, f: None, cancel
                     p.kill()
                 except Exception:
                     pass
+        if bgstore is not None:
+            try:
+                bgstore["f"].close()
+            except Exception:
+                pass
         for f in (tmp, tmp + ".lista.txt"):
             if os.path.exists(f):
                 try:
@@ -1473,7 +1600,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QSplitter, QV
                                QPlainTextEdit, QToolButton)
 
 APP_NAME = "Konwerter filmów"
-VERSION = "1.7"
+VERSION = "1.8"
 GITHUB_REPO = "bari12pl/KonwerterFilmow"
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "KonwerterFilmow")
 CFG_FILE = os.path.join(CFG_DIR, "ustawienia.json")
@@ -1662,11 +1789,11 @@ class Worker(QThread):
         if job.parts:
             return unique_path(os.path.join(self.out_cfg.get("folder") if self.out_cfg.get("mode") == "folder"
                                             and self.out_cfg.get("folder") else os.path.dirname(src),
-                                            job.merge_name + ("_bez_twarzy" if job.blur.get("enabled")
+                                            job.merge_name + (blur_suffix(job.blur) if blur_any(job.blur)
                                                               and job.prof["codec"] != "copy" else "") + ext))
         suffix = self.out_cfg.get("suffix", "_nowy")
-        if job.blur.get("enabled") and job.prof["codec"] != "copy":
-            suffix = self.out_cfg.get("suffix_blur", "_bez_twarzy")
+        if blur_any(job.blur) and job.prof["codec"] != "copy":
+            suffix = blur_suffix(job.blur)
         folder = os.path.dirname(src) if self.out_cfg.get("mode", "obok") == "obok" else self.out_cfg.get("folder")
         folder = folder or os.path.dirname(src)
         os.makedirs(folder, exist_ok=True)
@@ -1685,11 +1812,12 @@ class Worker(QThread):
                     if t0["phase"] != phase:
                         t0["phase"], t0["t"] = phase, time.time()
                     el = time.time() - t0["t"]
-                    name = "Szukanie twarzy" if phase == "analiza" else "Kodowanie"
+                    name = ("Szukanie twarzy" if job.blur.get("enabled") else "Oddzielanie ludzi od tła") \
+                        if phase == "analiza" else "Kodowanie"
                     txt = f"{name} {f * 100:.0f}%"
                     if 0.02 < f < 1 and el > 5:
                         txt += f" – zostało ok. {fmt_time(el / f * (1 - f))}"
-                    if job.blur.get("enabled") and job.prof["codec"] != "copy":
+                    if blur_any(job.blur) and job.prof["codec"] != "copy":
                         total = 0.5 * f if phase == "analiza" else 0.5 + 0.5 * f
                     else:
                         total = f
@@ -1747,6 +1875,12 @@ class DetectorHolder:
             if self.det is None:
                 self.det = FaceDetector()
             return self.det
+
+    def matter(self):
+        with self.lock:
+            if getattr(self, "_m", None) is None:
+                self._m = PersonMatter()
+            return self._m
 
 
 # ---------------------------------------------------------------- podgląd rozmywania
@@ -2043,7 +2177,18 @@ class PreviewDialog(QDialog):
                 s = 1600 / show.shape[1]
                 show = cv2.resize(show, (_even(show.shape[1] * s), _even(show.shape[0] * s)),
                                   interpolation=cv2.INTER_AREA)
-            out = preview_effect(show, faces + mfaces, j.blur) if j.blur.get("enabled") else show.copy()
+            out = show.copy()
+            if j.blur.get("background"):
+                m = self.holder.matter()
+                m.reset()
+                small = cv2.resize(show, (min(640, show.shape[1]), max(16, int(min(640, show.shape[1]) *
+                                   show.shape[0] / show.shape[1] / 2) * 2)), interpolation=cv2.INTER_AREA)
+                al = None
+                for _ in range(3):              # kilka przebiegów – model „rozgrzewa się” na tej samej klatce
+                    al = m.alpha(small)
+                out = preview_background(out, al, j.blur)
+            if j.blur.get("enabled"):
+                out = preview_effect(out, faces + mfaces, j.blur)
             if self.boxes.isChecked():
                 h, w = out.shape[:2]
                 for (cx, cy, fw, fh), dd in zip(faces, d):
@@ -2208,7 +2353,7 @@ class MergeDialog(QDialog):
 
 
 # ---------------------------------------------------------------- okno główne
-COLS = ["Plik", "Informacje", "Profil", "Twarze", "Stan"]
+COLS = ["Plik", "Informacje", "Profil", "Rozmycie", "Stan"]
 
 
 class MainWindow(QMainWindow):
@@ -2281,7 +2426,7 @@ class MainWindow(QMainWindow):
         b_rem.clicked.connect(self.remove_selected)
         b_clr = QPushButton("Usuń gotowe")
         b_clr.clicked.connect(self.remove_done)
-        self.b_prev = QPushButton("👁 Podgląd twarzy")
+        self.b_prev = QPushButton("👁 Podgląd rozmycia")
         self.b_prev.clicked.connect(self.preview)
         b_trim = QPushButton("✂ Przytnij")
         b_trim.clicked.connect(self.trim)
@@ -2339,7 +2484,7 @@ class MainWindow(QMainWindow):
         self.table.setColumnWidth(0, 170)
         self.table.setColumnWidth(1, 235)
         self.table.setColumnWidth(2, 175)
-        self.table.setColumnWidth(3, 55)
+        self.table.setColumnWidth(3, 70)
         self.table.setWordWrap(False)
         self.table.itemSelectionChanged.connect(self.show_settings)
         self.table.itemSelectionChanged.connect(self.update_buttons)
@@ -2447,7 +2592,7 @@ class MainWindow(QMainWindow):
         g.setColumnStretch(1, 1)
         pl.addWidget(gp)
 
-        gb = QGroupBox("Rozmywanie twarzy (w pełni automatyczne)")
+        gb = QGroupBox("Rozmywanie (w pełni automatyczne)")
         gl = QGridLayout(gb)
         self.blur_on = QCheckBox("Rozmyj wszystkie twarze w filmie")
         self.blur_on.setStyleSheet("font-weight:bold;")
@@ -2488,6 +2633,23 @@ class MainWindow(QMainWindow):
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#9aa4ae;")
         gl.addWidget(hint, 6, 0, 1, 2)
+        line = QFrame()
+        line.setFrameShape(QFrame.HLine)
+        line.setStyleSheet("color:#3a4048;")
+        gl.addWidget(line, 7, 0, 1, 2)
+        self.bg_on = QCheckBox("Rozmyj tło (ludzie zostają ostrzy)")
+        self.bg_on.setStyleSheet("font-weight:bold;")
+        self.bg_on.toggled.connect(lambda _: self.blur_changed())
+        gl.addWidget(self.bg_on, 8, 0, 1, 2)
+        self.bg_strength = QComboBox()
+        self.bg_strength.addItems(BG_STRENGTHS)
+        self.bg_strength.currentIndexChanged.connect(lambda _: self.blur_changed())
+        gl.addWidget(QLabel("Siła rozmycia tła"), 9, 0)
+        gl.addWidget(self.bg_strength, 9, 1)
+        hint2 = QLabel("Razem z rozmywaniem twarzy: widać tylko sylwetki ludzi – bez twarzy i bez otoczenia.")
+        hint2.setWordWrap(True)
+        hint2.setStyleSheet("color:#9aa4ae;")
+        gl.addWidget(hint2, 10, 0, 1, 2)
         gl.setColumnStretch(1, 1)
         pl.addWidget(gb)
 
@@ -2625,6 +2787,8 @@ class MainWindow(QMainWindow):
         i = self.prof_combo.findData(key)
         self.prof_combo.setCurrentIndex(max(0, i if i >= 0 else self.prof_combo.findData("__wlasny__")))
         self.blur_on.setChecked(bool(blur.get("enabled")))
+        self.bg_on.setChecked(bool(blur.get("background")))
+        self.bg_strength.setCurrentIndex(int(blur.get("bg_strength", 1)))
         self.effect.setCurrentIndex(max(0, self.effect.findData(blur.get("effect", "blur"))))
         self.strength.setCurrentIndex(int(blur.get("strength", 2)))
         self.accuracy.setCurrentIndex(int(blur.get("accuracy", 1)))
@@ -2652,6 +2816,8 @@ class MainWindow(QMainWindow):
         self.blur_on.setEnabled(not copy)
         for w in (self.effect, self.strength, self.accuracy, self.sens, self.margin):
             w.setEnabled(on)
+        self.bg_on.setEnabled(not copy)
+        self.bg_strength.setEnabled(not copy and self.bg_on.isChecked())
         self.sens_l.setText(f"{self.sens.value()}%")
         self.margin_l.setText(f"{self.margin.value()}%")
 
@@ -2680,7 +2846,8 @@ class MainWindow(QMainWindow):
             c = self.est_cache.get(self.est_key(j))
             if c:
                 exact += c[0]
-                t_sum += c[1] + (wi["duration"] * 0.6 if j.blur.get("enabled") and j.prof["codec"] != "copy" else 0)
+                t_sum += c[1] + (wi["duration"] * 0.6 if j.blur.get("enabled") and j.prof["codec"] != "copy" else 0) + \
+                    (wi["duration"] * 0.3 if j.blur.get("background") and j.prof["codec"] != "copy" else 0)
             else:
                 all_exact = False
         head = "Szacunek dla " + (f"{len(jobs)} filmów" if len(jobs) > 1 else "tego filmu") + \
@@ -2693,8 +2860,8 @@ class MainWindow(QMainWindow):
         if all_exact:
             txt = (f"<b>Plik: ok. {fmt_size(exact)}</b> ({exact / max(1, src) * 100:.0f}% oryginału)<br>"
                    f"<b>Czas: ok. {fmt_time(t_sum)}</b>")
-            if any(j.blur.get("enabled") and j.prof["codec"] != "copy" for j in jobs):
-                txt += " (z szukaniem twarzy – to zgrubne)"
+            if any(blur_any(j.blur) and j.prof["codec"] != "copy" for j in jobs):
+                txt += " (z rozmywaniem – to zgrubne)"
             txt += "<br><span style='color:#9aa4ae'>Policzone na próbce z filmu.</span>"
         else:
             txt = (f"<b>Plik: ok. {fmt_size(tot)}</b> (od {fmt_size(lo)} do {fmt_size(hi)})<br>"
@@ -2941,7 +3108,8 @@ class MainWindow(QMainWindow):
 
     # ---------- rozmywanie
     def blur_settings(self):
-        return dict(enabled=self.blur_on.isChecked(), effect=self.effect.currentData(),
+        return dict(enabled=self.blur_on.isChecked(), background=self.bg_on.isChecked(),
+                    bg_strength=self.bg_strength.currentIndex(), effect=self.effect.currentData(),
                     strength=self.strength.currentIndex(), accuracy=self.accuracy.currentIndex(),
                     sensitivity=self.sens.value(), margin=self.margin.value())
 
@@ -3026,7 +3194,9 @@ class MainWindow(QMainWindow):
     def update_row(self, r):
         j = self.jobs[r]
         vals = [j.title(), j.details(), j.prof_name,
-                "✔" if j.blur.get("enabled") and j.prof["codec"] != "copy" else "–", j.status]
+                ("–" if j.prof["codec"] == "copy" or not blur_any(j.blur) else
+                 "✔ + tło" if j.blur.get("enabled") and j.blur.get("background") else
+                 "✔" if j.blur.get("enabled") else "tło"), j.status]
         for c, v in enumerate(vals):
             it = self.table.item(r, c)
             if it is None:

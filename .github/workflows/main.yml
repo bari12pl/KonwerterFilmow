@@ -21,7 +21,7 @@ jobs:
       - name: Instalacja bibliotek
         run: pip install -r requirements.txt
 
-      - name: FFmpeg i model wykrywania twarzy
+      - name: FFmpeg i modele (twarze, tło)
         shell: pwsh
         run: |
           $ProgressPreference = 'SilentlyContinue'
@@ -33,6 +33,7 @@ jobs:
           Invoke-WebRequest -Uri "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip" -OutFile bl.zip
           Expand-Archive bl.zip -DestinationPath bl
           Copy-Item (Get-ChildItem bl -Recurse -Filter det_10g.onnx | Select-Object -First 1).FullName twarze.onnx
+          Invoke-WebRequest -Uri "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx" -OutFile tlo.onnx
           .\ffmpeg.exe -hide_banner -encoders | Select-String "amf|libx26"
 
       - name: Numer wersji (z pliku konwerter.py)
@@ -44,7 +45,7 @@ jobs:
           "v=$v" >> $env:GITHUB_OUTPUT
 
       - name: Budowanie programu
-        run: pyinstaller --noconfirm --onedir --windowed --name Konwerter_Filmow --icon ikona.ico --add-data "wersja.txt;." --add-data "ikona.ico;." --add-data "twarze.onnx;." --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." --collect-binaries onnxruntime konwerter.py
+        run: pyinstaller --noconfirm --onedir --windowed --name Konwerter_Filmow --icon ikona.ico --add-data "wersja.txt;." --add-data "ikona.ico;." --add-data "twarze.onnx;." --add-data "tlo.onnx;." --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." --collect-binaries onnxruntime konwerter.py
 
       - name: Sprawdzenie wykrywania twarzy na karcie graficznej
         shell: pwsh
