@@ -1618,7 +1618,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QSplitter, QV
                                QPlainTextEdit, QToolButton)
 
 APP_NAME = "Konwerter filmów"
-VERSION = "1.9"
+VERSION = "1.10"
 GITHUB_REPO = "bari12pl/KonwerterFilmow"
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "KonwerterFilmow")
 CFG_FILE = os.path.join(CFG_DIR, "ustawienia.json")
@@ -1671,6 +1671,59 @@ def fmt_time(s):
     if s >= 60:
         return f"{s // 60} min {s % 60:02d} s"
     return f"{s} s"
+
+
+# ---------------------------------------------------------------- dźwięk po zakończeniu
+SOUNDS = {"kropla": "Kropla", "dwa": "Dwa tony", "akord": "Akord"}
+
+
+def make_chime(path, style="dwa", ok=True):
+    """Łagodne dźwięki: czyste, niskie tony z miękkim początkiem i krótkim pogłosem."""
+    import wave
+    sr = 44100
+    if ok:
+        spec = {"kropla": ([(659.3, 0, 1.0)], 1.4, 0.012, 0.35, 0.16),
+                "dwa": ([(587.3, 0, 0.9), (880.0, 0.16, 0.8)], 1.6, 0.015, 0.38, 0.15),
+                "akord": ([(523.3, 0, 0.7), (659.3, 0.03, 0.6), (784.0, 0.06, 0.55)], 2.0, 0.09, 0.55, 0.13)}[style]
+    else:   # błąd – ten sam styl, tony w dół
+        spec = {"kropla": ([(440.0, 0, 1.0)], 1.4, 0.012, 0.35, 0.15),
+                "dwa": ([(659.3, 0, 0.9), (493.9, 0.18, 0.8)], 1.6, 0.015, 0.38, 0.14),
+                "akord": ([(440.0, 0, 0.7), (523.3, 0.03, 0.6), (659.3, 0.06, 0.55)], 2.0, 0.09, 0.55, 0.12)}[style]
+    notes, length, attack, decay, vol = spec
+    n = int(sr * length)
+    t = np.arange(n) / sr
+    out = np.zeros(n)
+    for f, st, amp in notes:
+        x = (t - st).clip(0)
+        env = np.where(t >= st, (1 - np.exp(-x / attack)) * np.exp(-x / decay), 0)
+        out += np.where(t >= st, np.sin(2 * np.pi * f * x) * env * amp, 0)
+    for d, g in ((0.06, 0.18), (0.097, 0.12), (0.151, 0.08), (0.23, 0.05)):
+        k = int(sr * d)
+        out[k:] += out[:-k] * g
+    out = out / np.abs(out).max() * vol
+    fl = int(sr * 0.3)
+    out[-fl:] *= np.linspace(1, 0, fl)
+    data = (out * 32767).astype("<i2")
+    with wave.open(path, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(np.stack([data, data], axis=1).tobytes())
+
+
+def play_chime(style="dwa", ok=True):
+    if style not in SOUNDS:
+        return
+    try:
+        os.makedirs(CFG_DIR, exist_ok=True)
+        path = os.path.join(CFG_DIR, f"dzwiek_{style}_{'ok' if ok else 'blad'}_v2.wav")
+        if not os.path.exists(path):
+            make_chime(path, style, ok)
+        if os.name == "nt":
+            import winsound
+            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------- aktualizacje (jak w Przeglądarce zdjęć)
@@ -2387,6 +2440,10 @@ class MainWindow(QMainWindow):
         self.cfg.setdefault("out", {"mode": "obok", "folder": "", "suffix": "_nowy", "suffix_blur": "_bez_twarzy"})
         self.cfg.setdefault("last_profile", "Jak oryginał – najwyższa jakość")
         self.cfg.setdefault("auto_update", True)
+        if self.cfg.get("sound") in (True, None):
+            self.cfg["sound"] = "dwa"
+        elif self.cfg.get("sound") is False:
+            self.cfg["sound"] = "brak"
         for p in list(self.cfg["profiles"].values()) + [self.cfg.get("last_custom") or {}]:
             if p.get("encoder") == "amd":
                 p["encoder"] = "gpu"
@@ -2477,6 +2534,16 @@ class MainWindow(QMainWindow):
         self.a_auto.setCheckable(True)
         self.a_auto.setChecked(self.cfg.get("auto_update", True))
         self.a_auto.toggled.connect(lambda v: (self.cfg.__setitem__("auto_update", v), save_cfg(self.cfg)))
+        from PySide6.QtGui import QActionGroup
+        sm = m.addMenu("Dźwięk po zakończeniu")
+        grp = QActionGroup(sm)
+        for key, name in list(SOUNDS.items()) + [("brak", "Bez dźwięku")]:
+            a = sm.addAction(name)
+            a.setCheckable(True)
+            a.setChecked(self.cfg.get("sound") == key)
+            grp.addAction(a)
+            a.triggered.connect(lambda _=False, k=key: (self.cfg.__setitem__("sound", k), save_cfg(self.cfg),
+                                                       play_chime(k, True)))
         m.addSeparator()
         m.addAction("Pokaż dziennik", self.show_log)
         m.addAction("O programie", self.about)
@@ -3416,6 +3483,9 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(msg + "  •  dwuklik na filmie otwiera jego folder")
         cancelled = self.worker.cancel.is_set()
         self.worker = None
+        if not cancelled:
+            play_chime(self.cfg.get("sound", "dwa"), bad == 0)
+            QApplication.alert(self, 0)          # miganie ikony na pasku zadań
         self.update_estimate()
         if self.shutdown.isChecked() and not cancelled and os.name == "nt":
             subprocess.Popen(["shutdown", "/s", "/t", "120", "/c",
