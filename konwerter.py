@@ -654,6 +654,10 @@ def video_codec_args(prof, depth, info, log=lambda s: None):
     if c == "copy":
         return ["-c:v", "copy"]
     hw = None
+    if enc in ("gpu", "amd") and c == "h264" and max(plan_geometry(info, prof)[1:]) > 4096:
+        log("Koder H.264 na karcie graficznej obsługuje najwyżej 4096 px – ten film koduje procesor "
+            "(albo wybierz H.265 lub rozdzielczość 4K).")
+        enc = "cpu"
     if enc in ("gpu", "amd"):
         hw, vendor = hw_encoder(c, depth)
         if hw:
@@ -693,8 +697,9 @@ def video_codec_args(prof, depth, info, log=lambda s: None):
     return a
 
 
-def out_pix_fmt(prof, depth):
-    if prof.get("encoder") in ("gpu", "amd") and prof.get("codec") != "copy" and \
+def out_pix_fmt(prof, depth, info=None):
+    too_big = info is not None and prof.get("codec") == "h264" and max(plan_geometry(info, prof)[1:]) > 4096
+    if prof.get("encoder") in ("gpu", "amd") and prof.get("codec") != "copy" and not too_big and \
             hw_encoder(prof["codec"], depth)[0]:
         return "p010le" if depth == 10 else "nv12"
     return "yuv420p10le" if depth == 10 else "yuv420p"
@@ -877,7 +882,7 @@ def build_encode_cmd(info, prof, out_path, blur=None, mask_wh=None, log=lambda s
     amap = ["-map", alab] if alab else ["-map", "0:a?"]
     af_simple = ["-af", af] if (af and not alab) else []
     pre = pre_filters(info, prof, crop, W, H, fps, bool(blur))
-    pix = out_pix_fmt(prof, depth)
+    pix = out_pix_fmt(prof, depth, info)
     if blur and blur.get("background"):
         mw, mh = mask_wh
         work = "yuv444p10le" if depth == 10 else "yuv444p"
@@ -1513,53 +1518,66 @@ def convert(info, prof, out_path, blur=None, progress=lambda ph, f: None, cancel
             manual.add_to(tracks)
             progress("analiza", 1.0)
 
-        # ---- przebieg 2: kodowanie
-        mw, mh = (0, 0)
-        if blur:
-            _, W, H = plan_geometry(info, prof)
-            mw, mh = mask_size(W, H)
-        cmd, fps = build_encode_cmd(info, prof, tmp, blur, (mw, mh), log)
-        log("ffmpeg " + " ".join(cmd[1:]))
-        p = subprocess.Popen(cmd, stdin=subprocess.PIPE if blur else subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
-        procs.append(p)
-        err_lines = []
-        threading.Thread(target=lambda: err_lines.extend(p.stderr.readlines()), daemon=True).start()
-        if blur:
-            threading.Thread(target=lambda: [None for _ in p.stdout], daemon=True).start()
-            total = len(tracks)
-            try:
-                for i, faces in enumerate(tracks):
-                    check()
-                    p.stdin.write(draw_mask(faces, mw, mh, blur["margin"]).tobytes())
-                    if bgstore is not None:
-                        off, ln = bgstore["idx"][min(i, len(bgstore["idx"]) - 1)]
-                        bgstore["f"].seek(off)
-                        al = np.frombuffer(zlib.decompress(bgstore["f"].read(ln)), np.uint8).reshape(
-                            bgstore["h"], bgstore["w"])
-                        # tło = odwrotność ludzi; lekko poszerzona sylwetka, żeby krawędź tła nie wchodziła na osobę
-                        al = cv2.dilate(al, np.ones((3, 3), np.uint8))
-                        al = cv2.GaussianBlur(al, (0, 0), 1.2)
-                        p.stdin.write((255 - cv2.resize(al, (mw, mh), interpolation=cv2.INTER_LINEAR)).tobytes())
-                    if i % 5 == 0:
-                        progress("kodowanie", i / total)
-            except (BrokenPipeError, OSError):
-                pass
-            try:
-                p.stdin.close()
-            except Exception:
-                pass
-        else:
-            t = threading.Thread(target=_read_progress, args=(p, info["duration"], progress, "kodowanie"),
-                                 daemon=True)
-            t.start()
-        while p.poll() is None:
-            check()
-            time.sleep(0.2)
-        if p.returncode != 0:
-            check()
-            msg = b"".join(err_lines).decode("utf-8", "replace").strip().splitlines()[-6:]
-            raise RuntimeError("ffmpeg zgłosił błąd:\n" + "\n".join(msg))
+        # ---- przebieg 2: kodowanie (gdy karta graficzna odmówi – drugi raz na procesorze)
+        attempts = [prof]
+        if prof.get("encoder") in ("gpu", "amd") and prof["codec"] != "copy":
+            attempts.append(dict(prof, encoder="cpu"))
+        for attempt, prof in enumerate(attempts):
+            mw, mh = (0, 0)
+            if blur:
+                _, W, H = plan_geometry(info, prof)
+                mw, mh = mask_size(W, H)
+            cmd, fps = build_encode_cmd(info, prof, tmp, blur, (mw, mh), log)
+            log("ffmpeg " + " ".join(cmd[1:]))
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE if blur else subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+            procs.append(p)
+            err_lines = []
+            threading.Thread(target=lambda: err_lines.extend(p.stderr.readlines()), daemon=True).start()
+            if blur:
+                threading.Thread(target=lambda: [None for _ in p.stdout], daemon=True).start()
+                total = len(tracks)
+                try:
+                    for i, faces in enumerate(tracks):
+                        check()
+                        p.stdin.write(draw_mask(faces, mw, mh, blur["margin"]).tobytes())
+                        if bgstore is not None:
+                            off, ln = bgstore["idx"][min(i, len(bgstore["idx"]) - 1)]
+                            bgstore["f"].seek(off)
+                            al = np.frombuffer(zlib.decompress(bgstore["f"].read(ln)), np.uint8).reshape(
+                                bgstore["h"], bgstore["w"])
+                            # tło = odwrotność ludzi; lekko poszerzona sylwetka, żeby krawędź tła nie wchodziła na osobę
+                            al = cv2.dilate(al, np.ones((3, 3), np.uint8))
+                            al = cv2.GaussianBlur(al, (0, 0), 1.2)
+                            p.stdin.write((255 - cv2.resize(al, (mw, mh), interpolation=cv2.INTER_LINEAR)).tobytes())
+                        if i % 5 == 0:
+                            progress("kodowanie", i / total)
+                except (BrokenPipeError, OSError):
+                    pass
+                try:
+                    p.stdin.close()
+                except Exception:
+                    pass
+            else:
+                t = threading.Thread(target=_read_progress, args=(p, info["duration"], progress, "kodowanie"),
+                                     daemon=True)
+                t.start()
+            while p.poll() is None:
+                check()
+                time.sleep(0.2)
+            if p.returncode != 0:
+                check()
+                msg = b"".join(err_lines).decode("utf-8", "replace").strip().splitlines()[-6:]
+                if attempt + 1 < len(attempts):
+                    log("Karta graficzna nie dała rady zakodować tego filmu (" + (msg[-1] if msg else "") +
+                        ") – koduje procesor.")
+                    procs.remove(p)
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                    continue
+                raise RuntimeError("ffmpeg zgłosił błąd:\n" + "\n".join(msg))
+            break
+
         progress("kodowanie", 1.0)
         os.replace(tmp, out_path)
         if prof.get("_keep_date"):
@@ -1600,7 +1618,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QSplitter, QV
                                QPlainTextEdit, QToolButton)
 
 APP_NAME = "Konwerter filmów"
-VERSION = "1.8"
+VERSION = "1.9"
 GITHUB_REPO = "bari12pl/KonwerterFilmow"
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "KonwerterFilmow")
 CFG_FILE = os.path.join(CFG_DIR, "ustawienia.json")
@@ -2852,6 +2870,10 @@ class MainWindow(QMainWindow):
                 all_exact = False
         head = "Szacunek dla " + (f"{len(jobs)} filmów" if len(jobs) > 1 else "tego filmu") + \
             f"  (oryginał: {fmt_size(src)}):<br>"
+        if any(j.prof.get("encoder") in ("gpu", "amd") and j.prof["codec"] == "h264" and
+               max(plan_geometry(j.work(), j.prof)[1:]) > 4096 for j in jobs):
+            head = ("<span style='color:#e6b450'>⚠ H.264 na karcie graficznej obsługuje najwyżej 4096 px – "
+                    "ten film zakoduje procesor (wolno). Wybierz H.265 albo rozdzielczość 4K.</span><br>") + head
         lims = [int(j.prof.get("limit_mb") or 0) for j in jobs if j.prof["codec"] != "copy"]
         if lims and all(lims):
             self.est.setText(head + f"<b>Plik: najwyżej {sum(lims)} MB</b> – jakość zostanie dobrana automatycznie "
