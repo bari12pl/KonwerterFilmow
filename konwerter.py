@@ -1473,7 +1473,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QSplitter, QV
                                QPlainTextEdit, QToolButton)
 
 APP_NAME = "Konwerter filmów"
-VERSION = "1.6"
+VERSION = "1.7"
 GITHUB_REPO = "bari12pl/KonwerterFilmow"
 CFG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "KonwerterFilmow")
 CFG_FILE = os.path.join(CFG_DIR, "ustawienia.json")
@@ -2260,6 +2260,7 @@ class MainWindow(QMainWindow):
         self.est_timer.timeout.connect(self.sample_estimate)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.row_menu)
+        self.update_buttons()
         self.update_estimate()
         threading.Thread(target=lambda: self.gpu_found.emit(gpu_name() or ""), daemon=True).start()
         if not res_path("ffmpeg.exe") and not shutil.which("ffmpeg"):
@@ -2287,14 +2288,23 @@ class MainWindow(QMainWindow):
         b_merge = QPushButton("🔗 Połącz zaznaczone")
         b_merge.setToolTip("Zaznacz kilka filmów (Ctrl + klik) i połącz je w jeden")
         b_merge.clicked.connect(self.merge)
+        self.b_trim, self.b_merge = b_trim, b_merge
+        self.b_rem = b_rem
         bar.addWidget(b_add)
         bar.addWidget(b_rem)
         bar.addWidget(b_clr)
-        bar.addSpacing(12)
+        bar.addStretch(1)
+        sep = QFrame()
+        sep.setFrameShape(QFrame.VLine)
+        sep.setStyleSheet("color:#3a4048;")
+        bar.addWidget(sep)
+        sel = QLabel("Zaznaczony film:")
+        sel.setStyleSheet("color:#9aa4ae;")
+        bar.addWidget(sel)
         bar.addWidget(self.b_prev)
         bar.addWidget(b_trim)
         bar.addWidget(b_merge)
-        bar.addStretch(1)
+        bar.addSpacing(12)
         more = QToolButton()
         more.setText("Więcej ▾")
         more.setPopupMode(QToolButton.InstantPopup)
@@ -2332,6 +2342,7 @@ class MainWindow(QMainWindow):
         self.table.setColumnWidth(3, 55)
         self.table.setWordWrap(False)
         self.table.itemSelectionChanged.connect(self.show_settings)
+        self.table.itemSelectionChanged.connect(self.update_buttons)
         self.table.cellClicked.connect(self.cell_clicked)
         self.table.cellDoubleClicked.connect(self.open_result)
         self.empty = QLabel("Przeciągnij tu filmy albo kliknij „＋ Dodaj filmy”.\n\n"
@@ -2725,6 +2736,18 @@ class MainWindow(QMainWindow):
         if gen == self.est_gen:
             self.update_estimate()
 
+    def update_buttons(self):
+        rows = self.sel_rows()
+        one = len(rows) == 1
+        self.b_prev.setEnabled(one)
+        self.b_trim.setEnabled(one and not self.jobs[rows[0]].parts)
+        self.b_merge.setEnabled(len(rows) >= 2)
+        self.b_rem.setEnabled(bool(rows))
+        self.b_prev.setToolTip("Podgląd rozmywania zaznaczonego filmu" if one else "Zaznacz jeden film na liście")
+        self.b_trim.setToolTip("Przytnij zaznaczony film" if one else "Zaznacz jeden film na liście")
+        self.b_merge.setToolTip("Połącz zaznaczone filmy w jeden" if len(rows) >= 2 else
+                                "Zaznacz co najmniej 2 filmy (Ctrl + klik)")
+
     # ---------- menu prawego przycisku
     def row_menu(self, pos):
         r = self.table.rowAt(pos.y())
@@ -2734,6 +2757,14 @@ class MainWindow(QMainWindow):
             self.table.selectRow(r)
         j = self.jobs[r]
         m = QMenu(self)
+        rows = self.sel_rows()
+        p1 = m.addAction("👁 Podgląd twarzy")
+        p1.setEnabled(len(rows) == 1)
+        p2 = m.addAction("✂ Przytnij")
+        p2.setEnabled(len(rows) == 1 and not j.parts)
+        p3 = m.addAction(f"🔗 Połącz zaznaczone ({len(rows)})")
+        p3.setEnabled(len(rows) >= 2)
+        m.addSeparator()
         a1 = m.addAction("Dodaj jeszcze raz (z innymi ustawieniami)")
         a2 = m.addAction("Zrób ponownie")
         a2.setEnabled(j.state in ("gotowe", "błąd", "przerwane"))
@@ -2754,6 +2785,12 @@ class MainWindow(QMainWindow):
             self.remove_selected()
         elif act == a5:
             self.show_report(j)
+        elif act == p1:
+            self.preview()
+        elif act == p2:
+            self.trim()
+        elif act == p3:
+            self.merge()
 
     def show_report(self, j):
         from PySide6.QtWidgets import QListWidget
